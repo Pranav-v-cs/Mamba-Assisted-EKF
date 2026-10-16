@@ -1,0 +1,23 @@
+[workspace]
+name = "mamba-assisted-ekf"
+channels = ["robostack-jazzy", "conda-forge"]
+platforms = ["osx-arm64", "osx-64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+ros-jazzy-ros-base = "*"
+ros-jazzy-rmw-cyclonedds-cpp = "*"
+colcon-common-extensions = "*"
+compilers = "*"
+cmake = "*"
+pkg-config = "*"
+make = "*"
+python = "3.12.*"
+pytorch = "*"
+
+[activation.env]
+ROS_DISTRO = "jazzy"
+RMW_IMPLEMENTATION = "rmw_cyclonedds_cpp"
+
+[tasks]
+build = "colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release"
+test = "colcon test && colcon test-result --verbose"
