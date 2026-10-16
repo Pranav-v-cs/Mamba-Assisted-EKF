@@ -17,6 +17,7 @@ def generate_launch_description():
     x = LaunchConfiguration('x')
     y = LaunchConfiguration('y')
     z = LaunchConfiguration('z')
+    model_file = LaunchConfiguration('model_file')
 
     # macOS cannot run gz server and GUI in one process; open the GUI with `gz sim -g`.
     server_only = '-s ' if sys.platform == 'darwin' else ''
@@ -29,7 +30,7 @@ def generate_launch_description():
         package='ros_gz_sim',
         executable='create',
         arguments=[
-            '-file', os.path.join(pkg_share, 'models', 'diff_bot', 'model.sdf'),
+            '-file', model_file,
             '-name', 'diff_bot',
             '-x', x, '-y', y, '-z', z,
         ],
@@ -47,10 +48,6 @@ def generate_launch_description():
             '/odom@nav_msgs/msg/Odometry[gz.msgs.Odometry',
             '/joint_states@sensor_msgs/msg/JointState[gz.msgs.Model',
             '/cmd_vel@geometry_msgs/msg/Twist]gz.msgs.Twist',
-            '/model/diff_bot/pose@geometry_msgs/msg/Pose[gz.msgs.Pose',
-        ],
-        remappings=[
-            ('/model/diff_bot/pose', '/ground_truth/pose'),
         ],
         output='screen',
     )
@@ -60,6 +57,10 @@ def generate_launch_description():
         DeclareLaunchArgument('x', default_value='0.0'),
         DeclareLaunchArgument('y', default_value='0.0'),
         DeclareLaunchArgument('z', default_value='2.0'),
+        DeclareLaunchArgument(
+            'model_file',
+            default_value=os.path.join(pkg_share, 'models', 'diff_bot', 'model.sdf'),
+        ),
         gz_sim,
         spawn_robot,
         bridge,

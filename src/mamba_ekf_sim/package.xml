@@ -4,7 +4,7 @@
   <name>mamba_ekf_sim</name>
   <version>0.0.1</version>
   <description>Procedurally generated Gazebo worlds and a sensor-equipped differential-drive robot for the Mamba-assisted ESEKF project.</description>
-  <maintainer email="pranavvv@example.com">Team 5</maintainer>
+  <maintainer email="pranav.vijayakumar216@gmail.com">Team 5</maintainer>
   <license>Apache-2.0</license>
 
   <exec_depend>ros_gz_sim</exec_depend>

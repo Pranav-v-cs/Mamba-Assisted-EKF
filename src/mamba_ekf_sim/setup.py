@@ -18,7 +18,7 @@ setup(
     install_requires=['setuptools'],
     zip_safe=True,
     maintainer='Team 5',
-    maintainer_email='pranavvv@example.com',
+    maintainer_email='pranav.vijayakumar216@gmail.com',
     description='Procedurally generated Gazebo worlds and robot for the Mamba-assisted ESEKF project.',
     license='Apache-2.0',
     entry_points={
