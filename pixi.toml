@@ -6,6 +6,9 @@ platforms = ["osx-arm64", "osx-64", "linux-64", "linux-aarch64"]
 [dependencies]
 ros-jazzy-ros-base = "*"
 ros-jazzy-rmw-cyclonedds-cpp = "*"
+ros-jazzy-ros-gz = "*"
+numpy = "*"
+pillow = "*"
 colcon-common-extensions = "*"
 compilers = "*"
 cmake = "*"
