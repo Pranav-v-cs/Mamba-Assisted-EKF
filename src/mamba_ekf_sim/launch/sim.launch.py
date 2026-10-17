@@ -20,7 +20,10 @@ def generate_launch_description():
     model_file = LaunchConfiguration('model_file')
 
     # macOS cannot run gz server and GUI in one process; open the GUI with `gz sim -g`.
-    server_only = '-s ' if sys.platform == 'darwin' else ''
+    # The camera and GPU lidar crash the macOS server, so macOS uses a CPU-lidar model without a camera.
+    is_macos = sys.platform == 'darwin'
+    server_only = '-s ' if is_macos else ''
+    default_model = 'model_macos.sdf' if is_macos else 'model.sdf'
     gz_sim = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(ros_gz_sim_share, 'launch', 'gz_sim.launch.py')),
         launch_arguments={'gz_args': [server_only + '-r ', world]}.items(),
@@ -59,7 +62,7 @@ def generate_launch_description():
         DeclareLaunchArgument('z', default_value='2.0'),
         DeclareLaunchArgument(
             'model_file',
-            default_value=os.path.join(pkg_share, 'models', 'diff_bot', 'model.sdf'),
+            default_value=os.path.join(pkg_share, 'models', 'diff_bot', default_model),
         ),
         gz_sim,
         spawn_robot,
