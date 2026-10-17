@@ -24,6 +24,8 @@ setup(
     entry_points={
         'console_scripts': [
             'generate_world = mamba_ekf_sim.terrain.generate_world:main',
+            'ground_truth = mamba_ekf_sim.ground_truth:main',
+            'terrain_lidar = mamba_ekf_sim.terrain_lidar:main',
         ],
     },
 )

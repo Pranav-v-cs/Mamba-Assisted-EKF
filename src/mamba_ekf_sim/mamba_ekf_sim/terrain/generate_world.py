@@ -120,6 +120,17 @@ def fractal_heightmap(resolution, roughness_beta, rng):
     return field / field.max()
 
 
+def height_at(params_path, x, y):
+    params = json.loads(Path(params_path).read_text())
+    size, res, amp = params["size_m"], params["resolution"], params["amplitude_m"]
+    image = Image.open(Path(params_path).with_suffix(".png"))
+    row = int(round((y + size / 2) / size * (res - 1)))
+    col = int(round((x + size / 2) / size * (res - 1)))
+    row = min(max(row, 0), res - 1)
+    col = min(max(col, 0), res - 1)
+    return float(image.getpixel((col, row))) / 65535 * amp
+
+
 def generate(args):
     rng = np.random.default_rng(args.seed)
     out = Path(args.output_dir)
@@ -194,7 +205,7 @@ def main(argv=None):
     parser.add_argument("--mu", type=float, default=0.9, help="base ground friction")
     parser.add_argument("--num-slip-zones", type=int, default=3)
     parser.add_argument("--zone-size", type=float, default=8.0, help="slip zone edge length (m)")
-    parser.add_argument("--slip-mu", type=float, default=0.2, help="friction inside slip zones")
+    parser.add_argument("--slip-mu", type=float, default=0.05, help="friction inside slip zones")
     parser.add_argument("--latitude", type=float, default=12.9716)
     parser.add_argument("--longitude", type=float, default=77.5946)
     generate(parser.parse_args(argv))
