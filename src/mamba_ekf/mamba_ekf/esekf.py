@@ -1,0 +1,131 @@
+"""Planar error-state EKF fusing IMU, wheel odometry and GPS.
+
+Nominal state x = [px, py, yaw, v, b_g, b_a]
+    px, py : position in the local ENU frame [m]
+    yaw    : heading [rad]
+    v      : forward speed in the body frame [m/s]
+    b_g    : gyro z bias [rad/s]
+    b_a    : accelerometer x bias [m/s^2]
+
+The IMU (gyro z, accel x) drives the prediction step. Wheel odometry observes
+forward speed and yaw rate (the latter makes the gyro bias observable), and
+GPS observes position. Each noise covariance can be scaled at runtime, which
+is how the Mamba mismatch detector adapts the filter.
+
+The error state has the same layout as the nominal state. For this planar
+model the error composes additively, so injection is a plain addition (with
+yaw wrapping) and the covariance reset Jacobian is the identity.
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+PX, PY, YAW, V, BG, BA = range(6)
+N_STATE = 6
+
+
+def wrap_angle(a):
+    return (a + np.pi) % (2.0 * np.pi) - np.pi
+
+
+@dataclass
+class NoiseParams:
+    gyro_noise: float = 0.01          # rad/s/sqrt(Hz)
+    accel_noise: float = 0.1          # m/s^2/sqrt(Hz)
+    gyro_bias_walk: float = 1e-4      # rad/s^2/sqrt(Hz)
+    accel_bias_walk: float = 1e-3     # m/s^3/sqrt(Hz)
+    wheel_v_std: float = 0.05         # m/s
+    wheel_w_std: float = 0.05         # rad/s
+    gps_std: float = 1.0              # m, used when the fix carries no covariance
+
+
+@dataclass
+class UpdateResult:
+    accepted: bool
+    nis: float                        # normalised innovation squared
+
+
+class PlanarESEKF:
+
+    def __init__(self, noise: NoiseParams | None = None,
+                 initial_std=(10.0, 10.0, np.pi, 1.0, 0.05, 0.5)):
+        self.noise = noise or NoiseParams()
+        self.x = np.zeros(N_STATE)
+        self.P = np.diag(np.square(initial_std))
+        self.last_gyro = 0.0          # latest raw gyro z, used by the wheel yaw-rate model
+        self.q_scale = 1.0
+        self.r_wheel_scale = 1.0
+        self.r_gps_scale = 1.0
+
+    # ------------------------------------------------------------------ predict
+    def predict(self, gyro_z: float, accel_x: float, dt: float) -> None:
+        if dt <= 0.0:
+            return
+        self.last_gyro = gyro_z
+        px, py, yaw, v, bg, ba = self.x
+        w = gyro_z - bg
+        a = accel_x - ba
+        c, s = np.cos(yaw), np.sin(yaw)
+
+        self.x[PX] = px + v * c * dt
+        self.x[PY] = py + v * s * dt
+        self.x[YAW] = wrap_angle(yaw + w * dt)
+        self.x[V] = v + a * dt
+
+        F = np.eye(N_STATE)
+        F[PX, YAW] = -v * s * dt
+        F[PX, V] = c * dt
+        F[PY, YAW] = v * c * dt
+        F[PY, V] = s * dt
+        F[YAW, BG] = -dt
+        F[V, BA] = -dt
+
+        n = self.noise
+        Q = np.zeros((N_STATE, N_STATE))
+        Q[YAW, YAW] = n.gyro_noise ** 2 * dt
+        Q[V, V] = n.accel_noise ** 2 * dt
+        Q[BG, BG] = n.gyro_bias_walk ** 2 * dt
+        Q[BA, BA] = n.accel_bias_walk ** 2 * dt
+
+        self.P = F @ self.P @ F.T + self.q_scale * Q
+
+    # ------------------------------------------------------------------ updates
+    def update_wheel(self, v_meas: float, w_meas: float) -> UpdateResult:
+        # Wheel yaw rate equals the true rate, i.e. gyro reading minus bias.
+        z = np.array([v_meas, w_meas])
+        h = np.array([self.x[V], self.last_gyro - self.x[BG]])
+        H = np.zeros((2, N_STATE))
+        H[0, V] = 1.0
+        H[1, BG] = -1.0
+        R = np.diag([self.noise.wheel_v_std ** 2, self.noise.wheel_w_std ** 2])
+        return self._update(z - h, H, self.r_wheel_scale * R)
+
+    def update_gps(self, east: float, north: float, cov: np.ndarray | None = None,
+                   gate: float = 0.0) -> UpdateResult:
+        z = np.array([east, north])
+        H = np.zeros((2, N_STATE))
+        H[0, PX] = 1.0
+        H[1, PY] = 1.0
+        R = cov if cov is not None else np.eye(2) * self.noise.gps_std ** 2
+        return self._update(z - self.x[[PX, PY]], H, self.r_gps_scale * R, gate)
+
+    def _update(self, y, H, R, gate: float = 0.0) -> UpdateResult:
+        S = H @ self.P @ H.T + R
+        S_inv = np.linalg.inv(S)
+        nis = float(y @ S_inv @ y)
+        if gate > 0.0 and nis > gate:
+            return UpdateResult(False, nis)
+
+        K = self.P @ H.T @ S_inv
+        dx = K @ y
+        I_KH = np.eye(N_STATE) - K @ H
+        self.P = I_KH @ self.P @ I_KH.T + K @ R @ K.T   # Joseph form
+
+        self._inject(dx)
+        return UpdateResult(True, nis)
+
+    def _inject(self, dx: np.ndarray) -> None:
+        self.x += dx
+        self.x[YAW] = wrap_angle(self.x[YAW])
+        # Reset Jacobian is identity for this additive error parameterisation.

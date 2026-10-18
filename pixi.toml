@@ -19,6 +19,10 @@ pkg-config = "*"
 make = "*"
 python = "3.12.*"
 pytorch = "*"
+numpy = "*"
+pytest = "*"
+# setuptools 80 dropped `develop --editable`, which colcon --symlink-install uses
+setuptools = "<80"
 
 [activation.env]
 ROS_DISTRO = "jazzy"

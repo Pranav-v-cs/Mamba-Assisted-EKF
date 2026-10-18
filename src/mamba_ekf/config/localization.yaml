@@ -1,0 +1,35 @@
+# Topic names are placeholders until the simulation branch lands; adjust to match.
+esekf_node:
+  ros__parameters:
+    imu_topic: /imu/data
+    wheel_odom_topic: /wheel/odom
+    gps_topic: /gps/fix
+    adaptive_noise_topic: /mamba/adaptive_noise
+    output_topic: /odometry/filtered
+    odom_frame: odom
+    base_frame: base_link
+    publish_tf: true
+    adaptive_timeout: 0.5
+    gps_gate: 13.8
+    use_gps_covariance: true
+    gyro_noise: 0.01
+    accel_noise: 0.1
+    gyro_bias_walk: 0.0001
+    accel_bias_walk: 0.001
+    wheel_v_std: 0.05
+    wheel_w_std: 0.05
+    gps_std: 1.0
+
+mamba_node:
+  ros__parameters:
+    imu_topic: /imu/data
+    wheel_odom_topic: /wheel/odom
+    cmd_vel_topic: /cmd_vel
+    adaptive_noise_topic: /mamba/adaptive_noise
+    device: auto
+    rate_hz: 20.0
+    window: 100
+    ewma_alpha: 0.1
+    threshold: 2.0
+    gain: 1.0
+    max_scale: 100.0
