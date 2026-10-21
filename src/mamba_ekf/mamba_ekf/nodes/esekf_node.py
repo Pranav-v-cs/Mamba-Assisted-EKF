@@ -1,4 +1,4 @@
-"""ROS 2 node wrapping PlanarESEKF.
+"""ROS 2 node wrapping the ESEKF Localizer.
 
 Subscribes: IMU, wheel odometry, GPS fix and (optionally) AdaptiveNoise.
 Publishes:  fused odometry and the odom -> base_link transform.
@@ -12,11 +12,12 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import Imu, NavSatFix, NavSatStatus
+from sensor_msgs.msg import Imu, NavSatFix
 from tf2_ros import TransformBroadcaster
 
-from mamba_ekf.esekf import BG, PX, PY, V, YAW, NoiseParams, PlanarESEKF
-from mamba_ekf.geo import LocalENU
+from mamba_ekf.esekf import BG, PX, PY, V, YAW, NoiseParams
+from mamba_ekf.imu import planar_imu_msg
+from mamba_ekf.localizer import Localizer, LocalizerParams
 from mamba_ekf_interfaces.msg import AdaptiveNoise
 
 
@@ -29,8 +30,8 @@ class ESEKFNode(Node):
     def __init__(self):
         super().__init__('esekf_node')
         p = self.declare_parameters('', [
-            ('imu_topic', '/imu/data'),
-            ('wheel_odom_topic', '/wheel/odom'),
+            ('imu_topic', '/imu'),
+            ('wheel_odom_topic', '/odom'),
             ('gps_topic', '/gps/fix'),
             ('adaptive_noise_topic', '/mamba/adaptive_noise'),
             ('output_topic', '/odometry/filtered'),
@@ -39,8 +40,10 @@ class ESEKFNode(Node):
             ('publish_tf', True),
             ('use_adaptive', True),
             ('adaptive_timeout', 0.5),      # s; fall back to nominal noise when stale
-            ('gps_gate', 13.8),             # chi2(2) 99.9%; <= 0 disables gating
+            ('gps_gate', LocalizerParams.gps_gate),      # chi2(2) 99.9%; <= 0 disables
+            ('gps_max_rejections', LocalizerParams.gps_max_rejections),
             ('use_gps_covariance', True),
+            ('imu_gravity_compensation', True),   # see mamba_ekf.imu
             ('gyro_noise', NoiseParams.gyro_noise),
             ('accel_noise', NoiseParams.accel_noise),
             ('gyro_bias_walk', NoiseParams.gyro_bias_walk),
@@ -52,9 +55,11 @@ class ESEKFNode(Node):
         self.params = {param.name: param.value for param in p}
         noise = NoiseParams(**{k: self.params[k] for k in NoiseParams.__dataclass_fields__})
 
-        self.ekf = PlanarESEKF(noise)
-        self.enu = LocalENU()
-        self.last_imu_time = None
+        self.localizer = Localizer(noise, LocalizerParams(
+            gps_gate=self.params['gps_gate'],
+            gps_max_rejections=self.params['gps_max_rejections'],
+            use_gps_covariance=self.params['use_gps_covariance']))
+        self.ekf = self.localizer.ekf
         self.last_adaptive_time = None
 
         self.odom_pub = self.create_publisher(Odometry, self.params['output_topic'], 10)
@@ -81,37 +86,26 @@ class ESEKFNode(Node):
 
     # ---------------------------------------------------------------- callbacks
     def on_imu(self, msg: Imu):
-        t = self.stamp_seconds(msg.header)
         self.check_adaptive_timeout()
-        if self.last_imu_time is not None:
-            self.ekf.predict(msg.angular_velocity.z, msg.linear_acceleration.x,
-                             t - self.last_imu_time)
-        self.last_imu_time = t
+        yaw_rate, accel = planar_imu_msg(msg, self.params['imu_gravity_compensation'])
+        self.localizer.on_imu(self.stamp_seconds(msg.header), yaw_rate, accel)
         self.publish(msg.header.stamp)
 
     def on_wheel(self, msg: Odometry):
-        if self.last_imu_time is None:
-            return
-        self.ekf.update_wheel(msg.twist.twist.linear.x, msg.twist.twist.angular.z)
+        self.localizer.on_wheel(msg.twist.twist.linear.x, msg.twist.twist.angular.z)
 
     def on_gps(self, msg: NavSatFix):
-        if self.last_imu_time is None or msg.status.status < NavSatStatus.STATUS_FIX:
-            return
-        east, north = self.enu.to_local(msg.latitude, msg.longitude)
         cov = None
-        if (self.params['use_gps_covariance']
-                and msg.position_covariance_type != NavSatFix.COVARIANCE_TYPE_UNKNOWN):
-            c = np.asarray(msg.position_covariance).reshape(3, 3)
-            cov = c[:2, :2]
-        result = self.ekf.update_gps(east, north, cov, self.params['gps_gate'])
-        if not result.accepted:
-            self.get_logger().warn(f'GPS fix rejected (NIS={result.nis:.1f})',
+        if msg.position_covariance_type != NavSatFix.COVARIANCE_TYPE_UNKNOWN:
+            cov = np.asarray(msg.position_covariance).reshape(3, 3)[:2, :2]
+        rejected = self.localizer.gps_rejected
+        self.localizer.on_gps(msg.latitude, msg.longitude, cov, msg.status.status)
+        if self.localizer.gps_rejected > rejected:
+            self.get_logger().warn('GPS fix rejected by innovation gate',
                                    throttle_duration_sec=1.0)
 
     def on_adaptive(self, msg: AdaptiveNoise):
-        self.ekf.q_scale = msg.q_scale
-        self.ekf.r_wheel_scale = msg.r_wheel_scale
-        self.ekf.r_gps_scale = msg.r_gps_scale
+        self.localizer.set_scales(msg.q_scale, msg.r_wheel_scale, msg.r_gps_scale)
         self.last_adaptive_time = self.get_clock().now()
 
     def check_adaptive_timeout(self):
@@ -119,7 +113,7 @@ class ESEKFNode(Node):
             return
         age = (self.get_clock().now() - self.last_adaptive_time).nanoseconds * 1e-9
         if age > self.params['adaptive_timeout']:
-            self.ekf.q_scale = self.ekf.r_wheel_scale = self.ekf.r_gps_scale = 1.0
+            self.localizer.set_scales()
             self.last_adaptive_time = None
             self.get_logger().warn('adaptive noise stale; reverting to nominal noise')
 

@@ -12,6 +12,7 @@ platforms = [
 [dependencies]
 ros-jazzy-ros-base = "*"
 ros-jazzy-rmw-cyclonedds-cpp = "*"
+ros-jazzy-ros-gz = "*"
 colcon-common-extensions = "*"
 compilers = "*"
 cmake = "*"
@@ -20,7 +21,12 @@ make = "*"
 python = "3.12.*"
 pytorch = "*"
 numpy = "*"
+pillow = "*"
 pytest = "*"
+matplotlib-base = "*"
+pyyaml = "*"
+pandas = "*"
+scipy = "*"
 # setuptools 80 dropped `develop --editable`, which colcon --symlink-install uses
 setuptools = "<80"
 
@@ -28,9 +34,14 @@ setuptools = "<80"
 ROS_DISTRO = "jazzy"
 RMW_IMPLEMENTATION = "rmw_cyclonedds_cpp"
 
+[activation]
+scripts = ["scripts/activate.sh"]
+
+# Each environment gets its own build/install tree so the installed entry points
+# use that environment's Python (e.g. CUDA PyTorch in `cuda`).
 [tasks]
-build = "colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release"
-test = "colcon test && colcon test-result --verbose"
+build = "colcon build --symlink-install --build-base build/$PIXI_ENVIRONMENT_NAME --install-base install/$PIXI_ENVIRONMENT_NAME --cmake-args -DCMAKE_BUILD_TYPE=Release"
+test = "colcon test --build-base build/$PIXI_ENVIRONMENT_NAME --install-base install/$PIXI_ENVIRONMENT_NAME && colcon test-result --test-result-base build/$PIXI_ENVIRONMENT_NAME --verbose"
 
 [feature.cuda]
 platforms = ["linux-64-cuda"]
@@ -39,6 +50,8 @@ platforms = ["linux-64-cuda"]
 pytorch-gpu = "*"
 cuda-version = "13.*"
 mamba-ssm = "*"
+# cuda.h for the Triton kernels mamba_ssm JIT-compiles (streaming step)
+cuda-cudart-dev = "*"
 
 [environments]
 cuda = ["cuda"]

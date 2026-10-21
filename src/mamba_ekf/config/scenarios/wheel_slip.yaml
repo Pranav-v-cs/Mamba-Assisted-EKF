@@ -1,0 +1,6 @@
+# Wheel slip episodes of increasing severity (e.g. mud, wet floor).
+seed: 0
+events:
+  - {type: wheel_slip, name: slip_mild,   start: 30.0, duration: 8.0,  v_factor: 1.3}
+  - {type: wheel_slip, name: slip_severe, start: 70.0, duration: 8.0,  v_factor: 2.0, w_factor: 1.5}
+  - {type: wheel_stuck, start: 110.0, duration: 5.0}

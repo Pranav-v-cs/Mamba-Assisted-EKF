@@ -34,3 +34,20 @@ def test_ref_matches_cuda_backend():
     ref_model.load_state_dict(cuda_model.state_dict())
     x = torch.randn(3, 50, 6, device='cuda')
     assert torch.allclose(ref_model(x), cuda_model(x), atol=1e-3)
+
+
+@pytest.mark.parametrize('backend', [
+    'ref',
+    pytest.param('cuda', marks=pytest.mark.skipif(not cuda_backend_available(),
+                                                  reason='needs CUDA + mamba_ssm')),
+])
+@torch.no_grad()
+def test_streaming_step_matches_full_forward(backend):
+    torch.manual_seed(0)
+    device = 'cuda' if backend == 'cuda' else 'cpu'
+    model = MambaDynamics(6, 4, d_model=32, n_layers=2, backend=backend).to(device).eval()
+    x = torch.randn(2, 40, 6, device=device)
+    full = model(x)
+    state = model.init_state(batch_size=2)
+    streamed = torch.stack([model.step(x[:, t], state) for t in range(x.shape[1])], dim=1)
+    assert torch.allclose(streamed, full, atol=1e-4)

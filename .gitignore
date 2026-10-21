@@ -2,8 +2,14 @@
 build/
 install/
 log/
-data/
-models/
+/data/
+/models/
 *.pt
 __pycache__/
 *.pyc
+/bags/
+/results/
+.vscode/
+/worlds/
+.DS_Store
+.pytest_cache/

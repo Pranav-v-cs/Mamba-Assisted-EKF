@@ -1,8 +1,8 @@
-# Topic names are placeholders until the simulation branch lands; adjust to match.
+# Topic names match the mamba_ekf_sim bridge (simulation branch).
 esekf_node:
   ros__parameters:
-    imu_topic: /imu/data
-    wheel_odom_topic: /wheel/odom
+    imu_topic: /imu
+    wheel_odom_topic: /odom
     gps_topic: /gps/fix
     adaptive_noise_topic: /mamba/adaptive_noise
     output_topic: /odometry/filtered
@@ -11,6 +11,7 @@ esekf_node:
     publish_tf: true
     adaptive_timeout: 0.5
     gps_gate: 13.8
+    gps_max_rejections: 5
     use_gps_covariance: true
     gyro_noise: 0.01
     accel_noise: 0.1
@@ -22,14 +23,20 @@ esekf_node:
 
 mamba_node:
   ros__parameters:
-    imu_topic: /imu/data
-    wheel_odom_topic: /wheel/odom
+    imu_topic: /imu
+    wheel_odom_topic: /odom
     cmd_vel_topic: /cmd_vel
     adaptive_noise_topic: /mamba/adaptive_noise
     device: auto
     rate_hz: 20.0
-    window: 100
+    window: 0             # history length; 0 = the model's training window
+    mode: window          # window: re-run history each tick | stream: O(1) recurrent step
     ewma_alpha: 0.1
     threshold: 2.0
     gain: 1.0
     max_scale: 100.0
+
+disturbance_injector:
+  ros__parameters:
+    labels_topic: /disturbance/active
+    labels_rate_hz: 10.0

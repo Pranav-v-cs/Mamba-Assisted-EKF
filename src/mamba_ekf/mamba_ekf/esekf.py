@@ -43,7 +43,11 @@ class NoiseParams:
 @dataclass
 class UpdateResult:
     accepted: bool
-    nis: float                        # normalised innovation squared
+    nis: float                        # normalised innovation squared (nominal R)
+    innovation: np.ndarray            # y = z - h(x)
+    S: np.ndarray                     # innovation covariance H P H^T + R
+    R: np.ndarray                     # measurement covariance actually used
+    R_nominal: np.ndarray             # measurement covariance before any scaling
 
 
 class PlanarESEKF:
@@ -57,6 +61,9 @@ class PlanarESEKF:
         self.q_scale = 1.0
         self.r_wheel_scale = 1.0
         self.r_gps_scale = 1.0
+        # Full measurement covariances estimated online (Sage-Husa / IAE); when set they
+        # replace the nominal R of that sensor (the scale factors still apply on top).
+        self.R_override = {'wheel': None, 'gps': None}
 
     # ------------------------------------------------------------------ predict
     def predict(self, gyro_z: float, accel_x: float, dt: float) -> None:
@@ -91,7 +98,8 @@ class PlanarESEKF:
         self.P = F @ self.P @ F.T + self.q_scale * Q
 
     # ------------------------------------------------------------------ updates
-    def update_wheel(self, v_meas: float, w_meas: float) -> UpdateResult:
+    def update_wheel(self, v_meas: float, w_meas: float,
+                     inflate_above: float = 0.0) -> UpdateResult:
         # Wheel yaw rate equals the true rate, i.e. gyro reading minus bias.
         z = np.array([v_meas, w_meas])
         h = np.array([self.x[V], self.last_gyro - self.x[BG]])
@@ -99,23 +107,39 @@ class PlanarESEKF:
         H[0, V] = 1.0
         H[1, BG] = -1.0
         R = np.diag([self.noise.wheel_v_std ** 2, self.noise.wheel_w_std ** 2])
-        return self._update(z - h, H, self.r_wheel_scale * R)
+        return self._update(z - h, H, R, self.r_wheel_scale, inflate_above=inflate_above,
+                            R_base=self.R_override['wheel'])
 
     def update_gps(self, east: float, north: float, cov: np.ndarray | None = None,
-                   gate: float = 0.0) -> UpdateResult:
+                   gate: float = 0.0, inflate_above: float = 0.0) -> UpdateResult:
         z = np.array([east, north])
         H = np.zeros((2, N_STATE))
         H[0, PX] = 1.0
         H[1, PY] = 1.0
         R = cov if cov is not None else np.eye(2) * self.noise.gps_std ** 2
-        return self._update(z - self.x[[PX, PY]], H, self.r_gps_scale * R, gate)
+        return self._update(z - self.x[[PX, PY]], H, R, self.r_gps_scale, gate, inflate_above,
+                            R_base=self.R_override['gps'])
 
-    def _update(self, y, H, R, gate: float = 0.0) -> UpdateResult:
-        S = H @ self.P @ H.T + R
+    def _update(self, y, H, R_nominal, scale=1.0, gate: float = 0.0,
+                inflate_above: float = 0.0, R_base=None) -> UpdateResult:
+        """``gate``: reject if the NIS under the scaled R exceeds it. ``inflate_above``:
+        robust update that inflates R by NIS / inflate_above above it (0 disables).
+
+        The reported ``nis`` uses the nominal R, so adaptation schemes that consume it
+        do not see their own scaling fed back.
+        """
+        HPH = H @ self.P @ H.T
+        nis = float(y @ np.linalg.solve(HPH + R_nominal, y))
+        R = scale * (R_nominal if R_base is None else R_base)
+        S = HPH + R
         S_inv = np.linalg.inv(S)
-        nis = float(y @ S_inv @ y)
-        if gate > 0.0 and nis > gate:
-            return UpdateResult(False, nis)
+        nis_scaled = float(y @ S_inv @ y)
+        if gate > 0.0 and nis_scaled > gate:
+            return UpdateResult(False, nis, y, S, R, R_nominal)
+        if inflate_above > 0.0 and nis_scaled > inflate_above:
+            R = R * (nis_scaled / inflate_above)
+            S = HPH + R
+            S_inv = np.linalg.inv(S)
 
         K = self.P @ H.T @ S_inv
         dx = K @ y
@@ -123,7 +147,7 @@ class PlanarESEKF:
         self.P = I_KH @ self.P @ I_KH.T + K @ R @ K.T   # Joseph form
 
         self._inject(dx)
-        return UpdateResult(True, nis)
+        return UpdateResult(True, nis, y, S, R, R_nominal)
 
     def _inject(self, dx: np.ndarray) -> None:
         self.x += dx

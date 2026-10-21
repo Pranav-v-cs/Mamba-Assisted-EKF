@@ -1,0 +1,7 @@
+# IMU and encoder faults, including vibration from rough terrain.
+seed: 0
+events:
+  - {type: vibration,     start: 30.0, duration: 15.0, gyro_amplitude: 0.2, accel_amplitude: 2.0, frequency: 15.0}
+  - {type: imu_bias,      start: 70.0, duration: 15.0, gyro: 0.05, accel: 0.3}
+  - {type: wheel_dropout, start: 105.0, duration: 5.0}
+  - {type: wheel_noise,   start: 125.0, duration: 10.0, v_std: 0.3, w_std: 0.3}

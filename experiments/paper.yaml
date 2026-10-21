@@ -1,0 +1,182 @@
+# Paper experiments: comparison, ablation and sensitivity studies, multi-seed.
+#
+#   pixi shell -e cuda
+#   ros2 run mamba_ekf run_experiment experiments/paper.yaml -o results/paper
+#   ros2 run mamba_ekf analyze_experiment results/paper        # re-run analysis only
+#
+# Stages: train -> tune -> eval -> latency -> analyze. Everything is cached by content
+# hash under the output directory: rerunning only computes what is missing or whose
+# definition changed. Paths are relative to this file.
+
+name: paper
+device: auto                 # training / prediction device; filter replay runs on CPU workers
+
+# Three disjoint sets of independent simulation runs. Statistics treat *recordings*
+# as the independent units, so the number of eval recordings sets the statistical
+# power: with N recordings the smallest attainable p-value is 2 / 2^N (N >= 6 needed
+# for p < 0.05, more after multiple-comparison correction; aim for 10+).
+data:
+  train: [../data/train/*.npz]       # nominal driving (bag_to_npz output)
+  tune: [../data/tune/*.npz]         # clean held-out runs for hyperparameter selection
+  eval: [../data/eval/*.npz]         # clean held-out runs; disturbances injected offline
+  # eval_disturbed: [../data/eval_online/*.npz]   # runs recorded with online injection
+
+evaluation:
+  scenarios: [wheel_slip, gps_degradation, sensor_faults, mixed]   # names or YAML paths
+  injection_seeds: [0, 1, 2, 3, 4]
+  include_clean: true        # also score undisturbed runs (false alarms, nominal cost)
+  init_from_gt: true         # same initial heading for every method
+  # Metric definitions: these are choices to state and justify in the paper.
+  metrics:
+    align: origin            # origin: GT translated to the first GPS fix | se2: best fit
+    post_window: 10.0        # s after a disturbance counted as its aftermath (peak error)
+    recovery_factor: 2.0     # recovered when error <= factor * pre-disturbance RMSE ...
+    recovery_floor: 0.5      # ... but never stricter than this many metres
+    recovery_hold: 1.0       # ... and it stays there for this many seconds
+    detection_hold: 0.5      # detected once noise inflation is sustained this long [s]
+
+# Every method with a `tune` grid is tuned the same way on data.tune (never on eval):
+# grid search minimising the objective averaged over tuning episodes.
+tuning:
+  injection_seeds: [100, 101]          # scenarios default to evaluation.scenarios
+  objective: rmse_pos
+  max_false_alarm: null                # e.g. 0.05 to require <= 5% false alarms
+
+analysis:
+  unit: recording            # recording (default, correct) | episode
+  alpha: 0.05
+  bootstrap: 2000
+
+training:
+  seeds: [0, 1, 2]
+  defaults: {epochs: 30, window: 100, batch_size: 64, lr: 0.001}
+
+# Shared tuning grids (YAML anchors). Learned methods all get the same detector grid,
+# and the NIS baseline gets the same threshold/gain grid, so no method is tuned more
+# carefully than another.
+x-grids:
+  detector: &detector {monitor.threshold: [1.5, 2.0, 3.0, 5.0], monitor.gain: [0.5, 1.0, 2.0]}
+  nis: &nis_grid {threshold: [1.5, 2.0, 3.0, 5.0], gain: [0.5, 1.0, 2.0]}
+
+# ------------------------------------------------------------------ models
+# TrainConfig fields; `base` inherits from another model, `model` holds arch kwargs.
+models:
+  mamba:       {arch: mamba, model: {d_model: 64, n_layers: 2, d_state: 16}}
+  gru:         {arch: gru, model: {d_model: 64, n_layers: 2}}
+  lstm:        {arch: lstm, model: {d_model: 64, n_layers: 2}}
+  transformer: {arch: transformer, model: {d_model: 64, n_layers: 2, n_heads: 4}}
+  tcn:         {arch: tcn, model: {d_model: 64, n_layers: 6}}     # receptive field 127
+  mlp:         {arch: mlp, model: {d_model: 128, n_layers: 2, lookback: 10}}
+
+  mamba_nocmd:   {base: mamba, drop_features: [cmd_v, cmd_w]}
+  mamba_nowheel: {base: mamba, drop_features: [wheel_v, wheel_w]}
+
+  mamba_w10:  {base: mamba, window: 10}
+  mamba_w25:  {base: mamba, window: 25}
+  mamba_w50:  {base: mamba, window: 50}
+  mamba_w200: {base: mamba, window: 200}
+
+  mamba_d16:  {base: mamba, model: {d_model: 16}}
+  mamba_d32:  {base: mamba, model: {d_model: 32}}
+  mamba_d128: {base: mamba, model: {d_model: 128}}
+
+  mamba_n4:   {base: mamba, model: {d_state: 4}}
+  mamba_n64:  {base: mamba, model: {d_state: 64}}
+
+# ----------------------------------------------------------------- methods
+# type: fixed | nis | iae | sage_husa | learned | oracle | combined. `localizer`
+# overrides LocalizerParams; `monitor` overrides MonitorParams (window defaults to
+# the model's training window); `groups` limits adapted scales; `tune` maps dotted
+# parameter paths to candidate values.
+#
+# The fixed ESEKF's nominal noise (config/localization.yaml) should come from the
+# simulated sensors' specifications; it is shared by every method and not tuned.
+methods:
+  fixed:  {type: fixed, label: ESEKF}
+  robust: {type: fixed, label: Robust ESEKF (χ²),          # Mahalanobis-test R inflation
+           localizer: {wheel_robust_chi2: 5.99, gps_robust_chi2: 5.99},
+           tune: {localizer.wheel_robust_chi2: [3.84, 5.99, 9.21, 13.8],
+                  localizer.gps_robust_chi2: [3.84, 5.99, 9.21, 13.8]}}
+  nis:    {type: nis, label: NIS-adaptive ESEKF, tune: *nis_grid}
+  iae:    {type: iae, label: IAE-ESEKF, window: 20, tune: {window: [5, 10, 20, 40]}}
+  sage_husa: {type: sage_husa, label: Sage-Husa AKF, b: 0.97,
+              tune: {b: [0.9, 0.95, 0.97, 0.99]}}
+
+  mlp:         {type: learned, model: mlp, label: MLP-AESEKF, tune: *detector}
+  tcn:         {type: learned, model: tcn, label: TCN-AESEKF, tune: *detector}
+  gru:         {type: learned, model: gru, label: GRU-AESEKF, tune: *detector}
+  lstm:        {type: learned, model: lstm, label: LSTM-AESEKF, tune: *detector}
+  transformer: {type: learned, model: transformer, label: Transformer-AESEKF, tune: *detector}
+  mamba:       {type: learned, model: mamba, label: Mamba-AESEKF (ours), tune: *detector}
+
+  hybrid: {type: combined, label: Mamba + NIS-GPS,
+           parts: [mamba, {type: nis, sensors: [gps]}],
+           tune: {parts.0.monitor.threshold: [1.5, 2.0, 3.0, 5.0],
+                  parts.1.threshold: [1.5, 2.0, 3.0, 5.0]}}
+  oracle: {type: oracle, label: Oracle (labels), tune: {scale: [5.0, 20.0, 100.0]}}
+
+  # ablation (each variant tuned with the same grid as the full method)
+  mamba_no_q:      {type: learned, model: mamba, groups: [r_wheel_scale], label: w/o IMU adaptation, tune: *detector}
+  mamba_no_wheel:  {type: learned, model: mamba, groups: [q_scale], label: w/o wheel adaptation, tune: *detector}
+  mamba_no_ewma:   {type: learned, model: mamba, monitor: {ewma_alpha: 1.0}, label: w/o smoothing, tune: *detector}
+  mamba_nocmd:     {type: learned, model: mamba_nocmd, label: w/o command input, tune: *detector}
+  mamba_nowheel_in: {type: learned, model: mamba_nowheel, label: w/o wheel input, tune: *detector}
+  mamba_stream:    {type: learned, model: mamba, monitor: {mode: stream}, label: streaming inference, tune: *detector}
+
+  # sensitivity (tuned like the full method; the threshold sweep below is not tuned)
+  mamba_w10:  {type: learned, model: mamba_w10, label: "L=10", tune: *detector}
+  mamba_w25:  {type: learned, model: mamba_w25, label: "L=25", tune: *detector}
+  mamba_w50:  {type: learned, model: mamba_w50, label: "L=50", tune: *detector}
+  mamba_w100: {type: learned, model: mamba, label: "L=100", tune: *detector}
+  mamba_w200: {type: learned, model: mamba_w200, label: "L=200", tune: *detector}
+
+  mamba_d16:  {type: learned, model: mamba_d16, label: "d=16", tune: *detector}
+  mamba_d32:  {type: learned, model: mamba_d32, label: "d=32", tune: *detector}
+  mamba_d64:  {type: learned, model: mamba, label: "d=64", tune: *detector}
+  mamba_d128: {type: learned, model: mamba_d128, label: "d=128", tune: *detector}
+
+  mamba_n4:  {type: learned, model: mamba_n4, label: "N=4", tune: *detector}
+  mamba_n16: {type: learned, model: mamba, label: "N=16", tune: *detector}
+  mamba_n64: {type: learned, model: mamba_n64, label: "N=64", tune: *detector}
+
+  mamba_t1: {type: learned, model: mamba, monitor: {threshold: 1.5}, label: "τ=1.5"}
+  mamba_t2: {type: learned, model: mamba, label: "τ=2"}
+  mamba_t3: {type: learned, model: mamba, monitor: {threshold: 3.0}, label: "τ=3"}
+  mamba_t5: {type: learned, model: mamba, monitor: {threshold: 5.0}, label: "τ=5"}
+
+# ----------------------------------------------------------------- studies
+studies:
+  comparison:
+    description: Proposed method vs classical and learned adaptive filters.
+    methods: [fixed, robust, nis, iae, sage_husa, mlp, tcn, gru, lstm, transformer, mamba,
+              hybrid, oracle]
+    reference: mamba
+  ablation:
+    description: Contribution of each component of the proposed method.
+    methods: [mamba, mamba_no_q, mamba_no_wheel, mamba_no_ewma, mamba_nocmd,
+              mamba_nowheel_in, mamba_stream, fixed]
+    reference: mamba
+  context_length:
+    description: Effect of the temporal context (history window) length.
+    methods: [mamba_w10, mamba_w25, mamba_w50, mamba_w100, mamba_w200]
+    reference: mamba_w100
+    sweep: {param: "context window L [samples]", log: true,
+            values: {mamba_w10: 10, mamba_w25: 25, mamba_w50: 50, mamba_w100: 100, mamba_w200: 200}}
+  model_size:
+    description: Model width.
+    methods: [mamba_d16, mamba_d32, mamba_d64, mamba_d128]
+    reference: mamba_d64
+    sweep: {param: model width d, log: true,
+            values: {mamba_d16: 16, mamba_d32: 32, mamba_d64: 64, mamba_d128: 128}}
+  state_size:
+    description: SSM state dimension.
+    methods: [mamba_n4, mamba_n16, mamba_n64]
+    reference: mamba_n16
+    sweep: {param: SSM state size N, log: true,
+            values: {mamba_n4: 4, mamba_n16: 16, mamba_n64: 64}}
+  threshold:
+    description: Sensitivity to the mismatch threshold.
+    methods: [mamba_t1, mamba_t2, mamba_t3, mamba_t5]
+    reference: mamba_t2
+    sweep: {param: mismatch threshold τ,
+            values: {mamba_t1: 1.5, mamba_t2: 2.0, mamba_t3: 3.0, mamba_t5: 5.0}}

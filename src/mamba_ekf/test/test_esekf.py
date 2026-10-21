@@ -51,3 +51,31 @@ def test_inflated_wheel_noise_limits_slip_damage():
     simulate(nominal, wheel_slip=0.5)
     simulate(adapted, wheel_slip=0.5)
     assert abs(adapted.x[V] - 1.0) < abs(nominal.x[V] - 1.0)
+
+
+def test_gps_gate_lockout_protection():
+    from mamba_ekf.localizer import Localizer, LocalizerParams
+    from mamba_ekf.geo import EARTH_RADIUS
+    loc = Localizer(params=LocalizerParams(gps_gate=13.8, gps_max_rejections=3))
+    loc.ekf.P = np.diag([0.01, 0.01, 0.01, 0.01, 1e-4, 1e-2])
+    loc.on_imu(0.0, 0.0, 0.0)
+    loc.on_gps(11.0, 77.0)                                   # sets the ENU origin
+    far = 11.0 + np.degrees(50.0 / EARTH_RADIUS)            # 50 m north
+    assert [loc.on_gps(far, 77.0).accepted for _ in range(4)] == [False, False, False, True]
+    assert loc.gps_consecutive_rejects == 0
+
+
+def test_robust_inflation_limits_outlier_pull():
+    plain = PlanarESEKF(initial_std=(1.0, 1.0, 0.1, 0.1, 0.01, 0.1))
+    robust = PlanarESEKF(initial_std=(1.0, 1.0, 0.1, 0.1, 0.01, 0.1))
+    plain.update_gps(20.0, 0.0)
+    result = robust.update_gps(20.0, 0.0, inflate_above=5.99)
+    assert result.accepted and result.R[0, 0] > result.R_nominal[0, 0]
+    assert 0.0 < robust.x[PX] < plain.x[PX]
+
+
+def test_update_reports_innovation_statistics():
+    ekf = PlanarESEKF()
+    r = ekf.update_wheel(1.0, 0.0)
+    assert r.innovation.shape == (2,) and r.S.shape == (2, 2)
+    assert np.isclose(r.nis, r.innovation @ np.linalg.solve(r.S, r.innovation))

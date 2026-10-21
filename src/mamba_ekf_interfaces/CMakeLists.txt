@@ -7,6 +7,7 @@ find_package(std_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/AdaptiveNoise.msg"
+  "msg/DisturbanceState.msg"
   DEPENDENCIES std_msgs
 )
 

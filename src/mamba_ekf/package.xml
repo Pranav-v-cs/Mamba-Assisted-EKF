@@ -18,7 +18,15 @@
   <exec_depend>rosbag2_py</exec_depend>
   <exec_depend>rosidl_runtime_py</exec_depend>
   <exec_depend>mamba_ekf_interfaces</exec_depend>
+  <exec_depend>ros_gz_bridge</exec_depend>
+  <!-- collect.launch.py only; on the simulation branch -->
+  <exec_depend>mamba_ekf_sim</exec_depend>
+  <exec_depend>python3-pil</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>python3-matplotlib</exec_depend>
+  <exec_depend>python3-pandas</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-pytorch</exec_depend>
 
   <test_depend>python3-pytest</test_depend>

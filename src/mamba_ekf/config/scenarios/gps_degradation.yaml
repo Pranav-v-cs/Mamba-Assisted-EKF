@@ -1,0 +1,6 @@
+# Urban canyon / tree cover: noisy fixes, a multipath jump, then an outage.
+seed: 0
+events:
+  - {type: gps_noise,   start: 30.0, duration: 20.0, std: 5.0}
+  - {type: gps_bias,    start: 70.0, duration: 10.0, east: 8.0, north: -4.0}
+  - {type: gps_dropout, start: 100.0, duration: 20.0}
