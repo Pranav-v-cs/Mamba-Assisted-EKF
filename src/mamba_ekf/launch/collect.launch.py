@@ -5,7 +5,7 @@
         seed:=7 duration:=300 bag_out:=bags/train/run_7
     ros2 run mamba_ekf bag_to_npz bags/train/run_7 -o data/train --world worlds/terrain_7.json
 
-Starts the simulator, drives the robot with seeded random commands and records the
+Starts the simulator (mamba_ekf_sim/sim.launch.py), drives the robot with seeded random commands and records the
 raw sensor streams, commands and ground truth on simulation time. The launch shuts
 down when the driver finishes. With ``scenario`` the disturbance injector also runs
 and its /disturbed/* outputs and labels are recorded (convert with --prefix
@@ -42,10 +42,6 @@ def launch_setup(context):
         launch_arguments={'world': str(world), 'x': arg['x'], 'y': arg['y'],
                           'headless': arg['headless']}.items())
     actions = [sim]
-    if arg['bridge_clock'].lower() == 'true':
-        actions.append(Node(package='ros_gz_bridge', executable='parameter_bridge',
-                            name='clock_bridge', output='log',
-                            arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock']))
 
     drive = Node(package='mamba_ekf', executable='drive', output='screen',
                  parameters=[{'use_sim_time': True, 'seed': int(arg['seed']),
@@ -81,9 +77,6 @@ def generate_launch_description():
                               description='disturbance scenario to inject online (optional)'),
         DeclareLaunchArgument('x', default_value='0.0'),
         DeclareLaunchArgument('y', default_value='0.0'),
-        DeclareLaunchArgument('headless', default_value='true',
-                              description='no Gazebo GUI (if sim.launch.py supports it)'),
-        DeclareLaunchArgument('bridge_clock', default_value='true',
-                              description='bridge /clock (sim.launch.py does not)'),
+        DeclareLaunchArgument('headless', default_value='true', description='no Gazebo GUI'),
         OpaqueFunction(function=launch_setup),
     ])

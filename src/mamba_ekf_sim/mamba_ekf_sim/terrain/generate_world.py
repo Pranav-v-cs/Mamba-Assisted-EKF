@@ -141,7 +141,12 @@ def generate(args):
 
     slip_zones = []
     for _ in range(args.num_slip_zones):
-        x, y = rng.uniform(-args.size / 2 + args.zone_size, args.size / 2 - args.zone_size, size=2)
+        # keep the spawn point (origin) off the ice: a robot starting on a zone never leaves it
+        while True:
+            x, y = rng.uniform(-args.size / 2 + args.zone_size, args.size / 2 - args.zone_size,
+                               size=2)
+            if np.hypot(x, y) >= args.spawn_clearance + args.zone_size:
+                break
         yaw = float(rng.uniform(0, np.pi))
         row = int((y + args.size / 2) / args.size * (args.resolution - 1))
         col = int((x + args.size / 2) / args.size * (args.resolution - 1))
@@ -204,6 +209,8 @@ def main(argv=None):
     parser.add_argument("--num-slip-zones", type=int, default=3)
     parser.add_argument("--zone-size", type=float, default=8.0, help="slip zone edge length (m)")
     parser.add_argument("--slip-mu", type=float, default=0.05, help="friction inside slip zones")
+    parser.add_argument("--spawn-clearance", type=float, default=5.0,
+                        help="min distance (m) from the origin spawn point to a slip zone's edge")
     parser.add_argument("--latitude", type=float, default=12.9716)
     parser.add_argument("--longitude", type=float, default=77.5946)
     generate(parser.parse_args(argv))

@@ -75,6 +75,12 @@ The terrain is not flat but the filter is planar, so every IMU reading goes thro
 acceleration (g·sin(pitch), 1.7 m/s² at 10°) and converts body rates to the heading rate.
 The nodes and `bag_to_npz` do this identically (`imu_gravity_compensation`, default on).
 
+Sensor noise is set in [model.sdf](src/mamba_ekf_sim/models/diff_bot/model.sdf): gyro
+0.005 rad/s white + 0.002 rad/s per-run bias, accelerometer 0.05 m/s² + 0.05 m/s² bias,
+GPS 1 m horizontal (DiffDrive encoder odometry has no noise model; its errors come from
+slip). The ESEKF's nominal noise in `localization.yaml` should be derived from these specs,
+plus margin for the planar model's error on rough terrain.
+
 Slip zones are physical disturbances: `bag_to_npz --world worlds/terrain_<seed>.json`
 labels the time the robot spends on one (from ground truth) as `wheel_slip`, exactly like
 an injected event.

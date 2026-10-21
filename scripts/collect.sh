@@ -27,8 +27,9 @@ for (( seed = first; seed < first + count; seed++ )); do
   if [[ -f "$data/run_$seed.npz" ]]; then echo "skip seed $seed (exists)"; continue; fi
   rm -rf "$bag"
   ros2 run mamba_ekf_sim generate_world --seed "$seed" --output-dir "$worlds" "${gen_args[@]}"
+  extra=(); prefix=()
+  if [[ -n "${SCENARIO:-}" ]]; then extra=(scenario:="$SCENARIO"); prefix=(--prefix /disturbed); fi
   ros2 launch mamba_ekf collect.launch.py world:="$PWD/$worlds/terrain_$seed.sdf" \
-      seed:="$seed" duration:="$duration" bag_out:="$bag" scenario:="${SCENARIO:-}"
-  prefix=(); [[ -n "${SCENARIO:-}" ]] && prefix=(--prefix /disturbed)
+      seed:="$seed" duration:="$duration" bag_out:="$bag" "${extra[@]}"
   ros2 run mamba_ekf bag_to_npz "$bag" -o "$data" --world "$worlds/terrain_$seed.json" "${prefix[@]}"
 done
