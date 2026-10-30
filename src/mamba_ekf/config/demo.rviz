@@ -1,0 +1,104 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+    Help Height: 0
+    Property Tree Widget:
+      Expanded: ~
+    Tree Height: 300
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid (10 m)
+      Enabled: true
+      Cell Size: 10
+      Plane Cell Count: 10
+      Color: 160; 160; 164
+      Alpha: 0.4
+      Reference Frame: <Fixed Frame>
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: Ground truth
+      Enabled: true
+      Topic:
+        Value: /demo/path/ground_truth
+        Depth: 1
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Line Style: Billboards
+      Line Width: 0.15
+      Color: 60; 200; 80
+      Alpha: 1
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: ESEKF (fixed noise)
+      Enabled: true
+      Topic:
+        Value: /demo/path/baseline
+        Depth: 1
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Line Style: Billboards
+      Line Width: 0.12
+      Color: 230; 75; 50
+      Alpha: 1
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: Mamba-AESEKF
+      Enabled: true
+      Topic:
+        Value: /demo/path/adaptive
+        Depth: 1
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Line Style: Billboards
+      Line Width: 0.12
+      Color: 50; 130; 255
+      Alpha: 1
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Live errors
+      Enabled: true
+      Topic:
+        Value: /demo/overlay
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+      Namespaces:
+        demo: true
+      Value: true
+  Enabled: true
+  Global Options:
+    Background Color: 40; 40; 44
+    Fixed Frame: world
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Measure
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Name: Current View
+      Angle: 0
+      Scale: 20
+      X: 0
+      Y: 0
+      Near Clip Distance: 0.01
+      Target Frame: robot
+      Value: TopDownOrtho (rviz_default_plugins)
+    Saved: ~
+Window Geometry:
+  Displays:
+    collapsed: false
+  Height: 900
+  Width: 1200
+  Hide Left Dock: false
+  Hide Right Dock: true
+  X: 0
+  Y: 0

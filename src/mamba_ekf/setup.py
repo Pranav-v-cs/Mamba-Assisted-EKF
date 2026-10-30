@@ -11,7 +11,7 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/config', glob('config/*.yaml')),
+        ('share/' + package_name + '/config', glob('config/*.yaml') + glob('config/*.rviz')),
         ('share/' + package_name + '/config/scenarios', glob('config/scenarios/*.yaml')),
         ('share/' + package_name + '/launch', glob('launch/*.launch.py')),
     ],
@@ -28,6 +28,7 @@ setup(
             'mamba_node = mamba_ekf.nodes.mamba_node:main',
             'disturbance_injector = mamba_ekf.nodes.disturbance_injector:main',
             'drive = mamba_ekf.nodes.drive:main',
+            'demo_compare = mamba_ekf.nodes.compare:main',
             'bag_to_npz = mamba_ekf.training.bag_to_npz:main',
             'train_dynamics = mamba_ekf.training.train:main',
             'evaluate_localization = mamba_ekf.evaluation.evaluate:main',

@@ -24,13 +24,14 @@ src/
     │   ├── world.py             # generated-world metadata, slip-zone labels
     │   ├── driving.py           # seeded random driving for data collection
     │   ├── models/              # Mamba + baseline dynamics models
-    │   ├── nodes/               # esekf_node, mamba_node, disturbance_injector, drive
+    │   ├── nodes/               # esekf_node, mamba_node, disturbance_injector, drive,
+    │   │                        # compare (live demo vs ground truth)
     │   ├── training/            # bag_to_npz, train_dynamics
     │   ├── evaluation/          # offline replay, metrics, plots, latency benchmark
     │   └── experiments/         # paper experiments: runner, adapters, analysis
     ├── config/localization.yaml
     ├── config/scenarios/        # disturbance scenarios
-    ├── launch/                  # localization.launch.py, collect.launch.py
+    ├── launch/                  # localization, collect, demo (side-by-side in Gazebo)
     └── test/
 experiments/paper.yaml           # comparison / ablation / sensitivity studies
 scripts/collect.sh               # dataset collection over world seeds
@@ -123,11 +124,21 @@ pixi shell -e cuda                        # workspace is sourced; ros2 run ... w
    ```
 3. **Run live** next to the simulator, optionally with a scenario from
    [config/scenarios](src/mamba_ekf/config/scenarios) (`wheel_slip`, `gps_degradation`,
-   `sensor_faults`, `mixed`) or your own YAML:
+   `sensor_faults`, `mixed`, `slip_in_gps_outage`) or your own YAML:
    ```bash
    ros2 launch mamba_ekf_sim sim.launch.py world:=$PWD/worlds/terrain_7.sdf
    ros2 launch mamba_ekf localization.launch.py model_path:=models/dynamics.pt scenario:=wheel_slip
    ```
+   **Side-by-side demo**: Gazebo GUI plus RViz with the ground-truth path (green), the
+   fixed-noise ESEKF (red) and the Mamba-adaptive ESEKF (blue). Both filters get the same
+   disturbed sensors; live errors, noise scales and active disturbances float above the
+   robot. Both use the world's GPS datum, so no alignment is needed:
+   ```bash
+   ros2 launch mamba_ekf demo.launch.py world:=$PWD/worlds/demo/terrain_900.sdf \
+       model_path:=$PWD/models/dynamics.pt scenario:=slip_in_gps_outage seed:=3
+   ```
+   (`duration:=150` s by default, `bag_out:=bags/demo/run` records it, `headless:=true
+   rviz:=false` for a batch run.)
 4. **Evaluate** baseline vs adaptive offline on identical inputs (table, `metrics.json`,
    per-run plots):
    ```bash

@@ -53,17 +53,13 @@ SDF_TEMPLATE = """<?xml version="1.0" ?>
           </surface>
         </collision>
         <visual name="visual">
+          <!-- textured mesh of the same heightmap: renders with every engine
+               (the ogre GUI draws heightmap visuals black) -->
           <geometry>
-            <heightmap>
-              <uri>{heightmap}</uri>
-              <size>{size} {size} {amplitude}</size>
-              <pos>{center} {center} 0</pos>
-            </heightmap>
+            <mesh>
+              <uri>{visual_mesh}</uri>
+            </mesh>
           </geometry>
-          <material>
-            <ambient>0.35 0.45 0.25 1</ambient>
-            <diffuse>0.35 0.45 0.25 1</diffuse>
-          </material>
         </visual>
       </link>
     </model>
@@ -118,11 +114,51 @@ def fractal_heightmap(resolution, roughness_beta, rng):
     return field / field.max()
 
 
+def write_ground_texture(out, resolution=512):
+    """Tileable grass/dirt texture shared by every world in ``out`` (visual only).
+
+    Uses its own generator so the terrain drawn for a seed does not change.
+    """
+    rng = np.random.default_rng(0)
+    coarse = fractal_heightmap(resolution, 2.0, rng)[..., None]   # FFT noise tiles
+    fine = fractal_heightmap(resolution, 1.0, rng)[..., None]
+    grass, dirt = np.array([0.30, 0.45, 0.18]), np.array([0.45, 0.36, 0.22])
+    mix = np.clip((coarse - 0.35) * 3.0, 0.0, 1.0)
+    rgb = (grass * (1 - mix) + dirt * mix) * (0.75 + 0.5 * fine)
+    Image.fromarray((np.clip(rgb, 0, 1) * 255).astype(np.uint8)).save(out / "ground_diffuse.png")
+
+
+def write_visual_mesh(out, name, height, size, amplitude, texture_size, step=2):
+    """OBJ (+ MTL) of the heightmap surface, every ``step``-th sample, UVs tiling the
+    ground texture every ``texture_size`` metres. Image row 0 is the north (+y) edge,
+    as Gazebo places heightmaps."""
+    h = height[::step, ::step] * amplitude
+    n = h.shape[0]
+    xs = np.linspace(-size / 2, size / 2, n)
+    x, y = np.meshgrid(xs, xs[::-1])                 # row 0 -> +y
+    dzdy, dzdx = np.gradient(h, -xs[1] + xs[0], xs[1] - xs[0])
+    normals = np.stack([-dzdx, -dzdy, np.ones_like(h)], -1)
+    normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
+    idx = np.arange(n * n).reshape(n, n) + 1         # OBJ indices start at 1
+    a, b, c, d = idx[:-1, :-1], idx[1:, :-1], idx[1:, 1:], idx[:-1, 1:]
+    faces = np.concatenate([np.stack([a, b, c], -1).reshape(-1, 3),     # CCW from above
+                            np.stack([a, c, d], -1).reshape(-1, 3)])
+    fmt = lambda arr, tag, f: "\n".join(tag + " " + " ".join(f % v for v in row) for row in arr)
+    lines = [f"mtllib {name}.mtl", "usemtl ground",
+             fmt(np.stack([x, y, h], -1).reshape(-1, 3), "v", "%.3f"),
+             fmt(np.stack([x, y], -1).reshape(-1, 2) / texture_size, "vt", "%.4f"),
+             fmt(normals.reshape(-1, 3), "vn", "%.4f"),
+             "\n".join(f"f {i}/{i}/{i} {j}/{j}/{j} {k}/{k}/{k}" for i, j, k in faces)]
+    (out / f"{name}.obj").write_text("\n".join(lines) + "\n")
+    (out / f"{name}.mtl").write_text("newmtl ground\nKa 1 1 1\nKd 1 1 1\nKs 0 0 0\n"
+                                     "map_Kd ground_diffuse.png\n")
+
+
 def height_at(params_path, x, y):
     params = json.loads(Path(params_path).read_text())
     size, res, amp = params["size_m"], params["resolution"], params["amplitude_m"]
     image = Image.open(Path(params_path).with_suffix(".png"))
-    row = int(round((y + size / 2) / size * (res - 1)))
+    row = int(round((size / 2 - y) / size * (res - 1)))     # row 0 is the +y edge
     col = int(round((x + size / 2) / size * (res - 1)))
     row = min(max(row, 0), res - 1)
     col = min(max(col, 0), res - 1)
@@ -148,8 +184,8 @@ def generate(args):
             if np.hypot(x, y) >= args.spawn_clearance + args.zone_size:
                 break
         yaw = float(rng.uniform(0, np.pi))
-        row = int((y + args.size / 2) / args.size * (args.resolution - 1))
-        col = int((x + args.size / 2) / args.size * (args.resolution - 1))
+        row = int(round((args.size / 2 - y) / args.size * (args.resolution - 1)))  # row 0: +y
+        col = int(round((x + args.size / 2) / args.size * (args.resolution - 1)))
         ground = float(height[row, col] * args.amplitude)
         slip_zones.append({
             "x": float(x),
@@ -173,6 +209,7 @@ def generate(args):
         lat=args.latitude,
         lon=args.longitude,
         heightmap=f"{name}.png",
+        visual_mesh=f"{name}_visual.obj",
         size=args.size,
         amplitude=args.amplitude,
         center=0,
@@ -180,6 +217,8 @@ def generate(args):
         slip_models=slip_models,
     )
     (out / f"{name}.sdf").write_text(sdf)
+    write_ground_texture(out)
+    write_visual_mesh(out, f"{name}_visual", height, args.size, args.amplitude, args.texture_size)
 
     params = {
         "seed": args.seed,
@@ -211,6 +250,8 @@ def main(argv=None):
     parser.add_argument("--slip-mu", type=float, default=0.05, help="friction inside slip zones")
     parser.add_argument("--spawn-clearance", type=float, default=5.0,
                         help="min distance (m) from the origin spawn point to a slip zone's edge")
+    parser.add_argument("--texture-size", type=float, default=5.0,
+                        help="ground texture tile edge (m)")
     parser.add_argument("--latitude", type=float, default=12.9716)
     parser.add_argument("--longitude", type=float, default=77.5946)
     generate(parser.parse_args(argv))

@@ -15,6 +15,10 @@ class LocalENU:
     def __init__(self):
         self.origin = None
 
+    def set_origin(self, lat_deg: float, lon_deg: float) -> None:
+        """Fix the origin (e.g. the simulator's datum) instead of using the first fix."""
+        self.origin = (np.radians(lat_deg), np.radians(lon_deg))
+
     def to_local(self, lat_deg: float, lon_deg: float) -> tuple[float, float]:
         lat, lon = np.radians(lat_deg), np.radians(lon_deg)
         if self.origin is None:

@@ -14,3 +14,4 @@ __pycache__/
 .DS_Store
 .pytest_cache/
 Team_*
+/logs_collect/

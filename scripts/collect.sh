@@ -11,8 +11,13 @@
 # Writes worlds/<split>/, bags/<split>/run_<seed> and data/<split>/run_<seed>.npz. Seeds
 # must not overlap between splits (each seed is a different terrain). Set
 # SCENARIO=<name> to also inject a scenario online (recorded under /disturbed).
-# Runs are sequential: one simulator at a time.
+# Runs are sequential: one simulator at a time. For parallel collection start several
+# copies on disjoint seeds, each with its own ROS_DOMAIN_ID and GZ_PARTITION.
+# ROS 2 and Gazebo traffic stays on loopback (a network change mid-run loses messages);
+# bag_to_npz rejects recordings with gaps, so a failed seed is redone on the next call.
 set -euo pipefail
+export CYCLONEDDS_URI=${CYCLONEDDS_URI:-file://$(cd "$(dirname "$0")" && pwd)/cyclonedds_localhost.xml}
+export GZ_IP=${GZ_IP:-127.0.0.1}
 
 split=${1:?split}; first=${2:?first seed}; count=${3:?count}; duration=${4:-300}
 shift $(( $# < 4 ? $# : 4 ))

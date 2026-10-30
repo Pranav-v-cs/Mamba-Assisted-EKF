@@ -115,6 +115,9 @@ def main():
                     help='grow slip zones by this much [m] (robot footprint)')
     ap.add_argument('--no-gravity-compensation', action='store_true',
                     help='keep raw gyro z / accel x (only for flat worlds)')
+    ap.add_argument('--max-gap', type=float, default=1.0,
+                    help='reject a bag whose IMU or ground truth has a gap longer than this '
+                         '[s] (lost messages); 0 disables')
     args = ap.parse_args()
 
     p = args.prefix.rstrip('/')
@@ -125,6 +128,12 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     for bag in args.bags:
         rec = read_bag(bag, topics, gravity_compensation=not args.no_gravity_compensation)
+        # injected dropouts only hit wheel and GPS, so IMU / GT gaps mean lost messages
+        for name, t in (('imu', rec.imu_t), ('ground truth', rec.gt_t)):
+            gap = np.diff(t).max(initial=0.0)
+            if args.max_gap > 0 and gap > args.max_gap:
+                raise SystemExit(f'{bag}: {name} has a {gap:.1f} s gap (lost messages); '
+                                 f'not converted (--max-gap {args.max_gap})')
         if args.world:
             if not len(rec.gt_t):
                 raise SystemExit(f'{bag}: --world needs ground truth ({args.gt_topic})')

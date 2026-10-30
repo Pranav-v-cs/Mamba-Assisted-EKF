@@ -1,0 +1,8 @@
+# Wheel faults while GPS is unavailable (e.g. muddy track under tree cover): the
+# filter must dead-reckon, so it matters whether it trusts the wheels or the IMU.
+seed: 0
+events:
+  - {type: gps_dropout, name: gps_outage_1, start: 30.0, duration: 30.0}
+  - {type: wheel_slip,  name: slip,         start: 38.0, duration: 12.0, v_factor: 1.6, w_factor: 1.3}
+  - {type: gps_dropout, name: gps_outage_2, start: 90.0, duration: 25.0}
+  - {type: wheel_stuck, name: wheel_stuck,  start: 97.0, duration: 6.0}

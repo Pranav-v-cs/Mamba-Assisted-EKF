@@ -35,6 +35,13 @@ def test_gps_bias_shifts_position_in_metres():
     assert injector({'type': 'gps_dropout', 'start': 0, 'duration': 1}).gps(0.5, 11, 77) is None
 
 
+def test_enu_fixed_origin_ignores_first_fix():
+    enu = LocalENU()
+    enu.set_origin(11.0, 77.0)
+    east, north = enu.to_local(11.00001, 77.0)       # first fix ~1.1 m north of the datum
+    assert east == pytest.approx(0.0) and north == pytest.approx(1.113, abs=1e-3)
+
+
 def test_imu_bias_and_labels():
     inj = injector({'type': 'imu_bias', 'name': 'hot_gyro', 'start': 0, 'duration': 1,
                     'gyro': 0.05, 'accel': 0.3})

@@ -43,6 +43,8 @@ class ESEKFNode(Node):
             ('gps_gate', LocalizerParams.gps_gate),      # chi2(2) 99.9%; <= 0 disables
             ('gps_max_rejections', LocalizerParams.gps_max_rejections),
             ('use_gps_covariance', True),
+            ('gps_origin_lat', float('nan')),     # ENU datum [deg]; NaN: the first fix
+            ('gps_origin_lon', float('nan')),
             ('imu_gravity_compensation', True),   # see mamba_ekf.imu
             ('gyro_noise', NoiseParams.gyro_noise),
             ('accel_noise', NoiseParams.accel_noise),
@@ -59,6 +61,9 @@ class ESEKFNode(Node):
             gps_gate=self.params['gps_gate'],
             gps_max_rejections=self.params['gps_max_rejections'],
             use_gps_covariance=self.params['use_gps_covariance']))
+        origin = (self.params['gps_origin_lat'], self.params['gps_origin_lon'])
+        if np.all(np.isfinite(origin)):
+            self.localizer.enu.set_origin(*origin)
         self.ekf = self.localizer.ekf
         self.last_adaptive_time = None
 
