@@ -13,3 +13,4 @@ __pycache__/
 /worlds/
 .DS_Store
 .pytest_cache/
+Team_*
