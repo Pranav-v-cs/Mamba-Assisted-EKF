@@ -4,99 +4,223 @@
 \usepackage{amsmath,amssymb}
 \usepackage{graphicx}
 \usepackage{booktabs}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
 
 \begin{document}
 
-\title{Mamba-Assisted Adaptive ESEKF for Robust Robot Localization}
+\title{Mamba-Assisted Adaptive Error-State Kalman Filtering for Robust Localization of Agricultural Ground Robots}
 
 \author{%
-Kanishkamithra~R,~Pranav~V,~and~Sandeep~S%
-\thanks{K. R, P. V, and S. S are with the Department of Computer Science and Engineering. Corresponding author: [email]. Guide: Dr. M. Karthigha, Assistant Professor (Selection Grade).}%
+\IEEEauthorblockN{Dr.~M.~Karthigha$^{*}$, Pranav~V, Sandeep~S, and Kanishkamithra~R}\\
+\IEEEauthorblockA{Department of Computer Science and Engineering\\
+$^{*}$Corresponding author: Dr.~M.~Karthigha, Assistant Professor (Selection Grade)}%
 }
 
 \maketitle
 
 \begin{abstract}
-Wheel slip, sensor faults and GPS degradation break the fixed noise assumptions of an error-state Kalman filter (ESEKF), which then reacts only to instantaneous residuals. We propose a Mamba-assisted adaptive ESEKF for planar mobile-robot localization that fuses IMU, wheel odometry and GPS. A Mamba latent dynamics model, trained on nominal driving, predicts the next sensor readings from a temporal history. Its normalised prediction error is smoothed per sensor group and mapped to noise scale factors for the filter. We compare the method against fixed, robust, innovation-based and recurrent or attention-based adaptive filters in a Gazebo simulation with injected and physical disturbances. [Headline quantitative results to be inserted after the paper experiment run.]
+Agricultural ground robots localise by fusing an inertial measurement unit (IMU), wheel odometry and GNSS in an error-state extended Kalman filter (ESEKF). The filter assumes stable noise levels and a correct motion model, and both assumptions break in the field: wheels slip on wet or muddy soil, rough terrain changes the IMU's vibration and bias, and crop canopy blocks or corrupts GNSS. A fixed-noise filter keeps trusting a sensor that has become unreliable and drifts. We propose a Mamba-assisted adaptive ESEKF in which a selective state-space model, trained on nominal driving, predicts the next IMU and wheel readings from a history of commands and sensor readings. Its normalised, time-smoothed prediction mismatch is mapped to sensor-specific scale factors on the filter's process and measurement noise. The Mamba model never sees the filter state and never estimates pose; the ESEKF remains the estimator. We describe the architecture, the simulated agricultural scenarios (wet-soil and mud-induced slip, rough terrain, GNSS degradation and outage), and a benchmarking protocol against fixed-noise, residual-based adaptive, RTK-GNSS, SLAM and factor-graph baselines on identical recordings. The inference path and the noise scaling are implemented; model training and the comparative experiments are pending. [Headline quantitative results to be inserted after the experiment run.]
 \end{abstract}
 
 \begin{IEEEkeywords}
-Adaptive Kalman filtering, error-state EKF, Mamba, state space models, mobile robot localization, sensor fusion, model mismatch detection.
+Adaptive Kalman filtering, error-state EKF, Mamba, state-space models, agricultural robotics, wheel slip, GNSS outage, sensor fusion, model mismatch detection.
 \end{IEEEkeywords}
 
 \section{Introduction}
-\IEEEPARstart{A}{utonomous} mobile robots estimate their pose by fusing inertial, wheel-odometry and GPS measurements. An error-state extended Kalman filter (ESEKF) is the standard tool for this task because it is efficient and physically interpretable \cite{sola2017,kalman1960}. Its performance depends on noise covariances that are chosen once, usually for nominal conditions. In practice the robot meets wheel slip on loose terrain, sensor faults, GPS degradation and vibration. Under these disturbances a fixed-covariance filter either over-trusts corrupted measurements or discards useful ones.
+\IEEEPARstart{A}{utonomous} field robots for crop monitoring, weeding and scouting must tie every measurement to a row and a plant. They estimate their pose by fusing an IMU, wheel odometry and GNSS, and the error-state extended Kalman filter (ESEKF) is the standard tool for this fusion because it is efficient and physically interpretable \cite{kalman1960,sola2017}. Its accuracy rests on two things: the noise covariances it is given, and the assumption that each sensor measures what the model says it measures.
 
-Adaptive filters address this by estimating noise statistics online. Most such methods react to the current innovation or residual only \cite{mehra1970,sage1969,mohamed1999}. They do not use the longer temporal pattern of how the robot normally moves and senses.
+Agricultural fields violate both. Wheel odometry reads high under slip in wet or muddy soil, because wheel rotation no longer matches ground motion. IMU vibration and bias change with terrain. GNSS error jumps when satellites are occluded by canopy or corrupted by multipath. A fixed covariance cannot represent these changes, and a wrongly trusted sensor biases the whole state. The robot still produces data, but attributes it to the wrong location, so the failure is quiet. Localization that stays reliable on soft, uneven ground, and degrades predictably when GNSS is lost, would make such robots usable on smaller farms without RTK base stations or permanent markers.
 
-Sequence models can learn that pattern. State space models such as Mamba \cite{gu2023mamba} capture long context at linear cost in sequence length, which suits a real-time onboard predictor. We use a Mamba latent dynamics model trained on nominal driving to predict the next sensor readings. The normalised prediction error then serves as a disturbance indicator that scales the filter's process and measurement noise.
+Adaptive Kalman filters estimate noise statistics online from the filter's own innovation sequence \cite{mehra1970,sage1969,mohamed1999}. That signal is instantaneous, confounds sensor faults with model error and ordinary manoeuvres, and is distorted when the state is already wrong. A model trained on nominal driving can instead learn what the sensors usually report given the commands sent and the recent history. Deviations from its prediction are a disturbance signal that does not depend on the filter state and integrates a longer window than one residual.
 
-The contributions of this work are:
+We investigate Mamba \cite{gu2023mamba}, a selective state-space model with linear-time inference in sequence length and a constant-cost recurrent form, as that predictor. Its role is narrow: it predicts the next IMU and wheel readings, and its normalised mismatch scales the ESEKF's process and measurement noise. It does not estimate pose and does not replace the filter.
+
+The research objectives are to:
 \begin{enumerate}
-\item An adaptive ESEKF whose noise scales are driven by the prediction error of a Mamba dynamics model, with the ESEKF kept as the estimator.
-\item A per-sensor-group mismatch detector with smoothing, threshold and gain, tuned identically for all learned methods.
-\item A controlled comparison against classical adaptive filters and against recurrent, convolutional and attention-based predictors, with ablations and sensitivity studies over context length, model size, state size and threshold.
+\item quantify how much a fixed-noise ESEKF degrades under agricultural disturbances (wheel slip, rough terrain, GNSS degradation and outage) in simulation;
+\item build a Mamba sensor-prediction model and measure whether its mismatch detects disturbances earlier and more reliably than residual-based detectors;
+\item use the mismatch to adapt the ESEKF's process and measurement noise, and measure the change in position error, recovery time and drift;
+\item benchmark the filter against established localization approaches under identical inputs; and
+\item verify that the approach runs in real time on embedded compute.
 \end{enumerate}
 
-Section~\ref{sec:related} reviews related work. Section~\ref{sec:method} describes the method. Section~\ref{sec:experiments} describes the experimental protocol. Section~\ref{sec:conclusion} concludes the paper.
+The proposed contributions are a mismatch-driven, sensor-specific covariance adaptation for a planar ESEKF, in which a Mamba model predicts sensor readings rather than pose or covariances, and a controlled agricultural benchmark that compares it with classical, learned and SLAM-based alternatives. Section~\ref{sec:related} surveys related work and states which parts of this are new and which are established. We treat the performance claims as hypotheses until the experiments in Section~\ref{sec:experiments} are run.
 
 \section{Literature Survey}
 \label{sec:related}
 
-\textbf{A. Kalman filtering for localization.} The Kalman filter \cite{kalman1960} is the optimal linear estimator under Gaussian noise with known covariances. Its nonlinear extension, the EKF, linearises the motion and measurement models. The error-state formulation estimates small deviations from a nominal state, which keeps the linearisation accurate for attitude and pose \cite{sola2017}. Our filter is a planar ESEKF that fuses IMU, wheel odometry and GPS.
+\subsection{Kalman filtering for robot localization}
+The Kalman filter \cite{kalman1960} is the optimal linear estimator under Gaussian noise with known covariances. The extended Kalman filter linearises nonlinear motion and measurement models, and the error-state formulation estimates small deviations from a nominal state propagated by the IMU, which keeps the linearisation accurate for attitude and pose \cite{sola2017}. Our filter is a planar ESEKF over position, yaw, speed and IMU biases, corrected by wheel odometry and GNSS.
 
-\textbf{B. Adaptive noise estimation.} A fixed covariance is a known weakness when the noise changes. Mehra \cite{mehra1970} proposed identifying process and measurement noise from innovation statistics. Sage and Husa \cite{sage1969} developed a recursive estimator of unknown noise statistics. Mohamed and Schwarz \cite{mohamed1999} applied innovation-based adaptation to INS/GPS integration. These methods adapt from the instantaneous innovation. They respond quickly to a sudden change, but they do not model what the robot normally does, so a slow drift or a repeated pattern of disturbance is hard to separate from normal motion.
+\subsection{Residual-based adaptive filtering}
+Mehra \cite{mehra1970} identified process and measurement noise variances from innovation statistics. Sage and Husa \cite{sage1969} gave a recursive estimator of unknown noise statistics. Mohamed and Schwarz \cite{mohamed1999} introduced innovation-based adaptive estimation (IAE) for INS/GPS integration, in which the measurement covariance is estimated from a window of innovations. In practice, many systems scale the noise when the normalised innovation squared (NIS) exceeds a $\chi^2$ threshold, or gate the measurement altogether. Wagner \emph{et al.} \cite{wagner2023ugv} apply this to wheel slip on an uncrewed ground vehicle: wheel-odometry covariance is inflated in steps as its Mahalanobis distance from the estimate crosses fixed thresholds. These methods are cheap and need no training data. They react to the most recent update only, cannot tell a sensor fault from a model error or a manoeuvre, and are distorted when the state is already wrong. We use NIS-adaptive, IAE and Sage--Husa filters as baselines.
 
-\textbf{C. Robust and fault-tolerant filtering.} Chi-squared gating of the innovation rejects outlier measurements, and it is a common way to make a filter robust to faults. Gating decides per measurement whether to accept it. It does not raise the uncertainty of the state in proportion to how wrong the model has become. We include a chi-squared robust ESEKF as a baseline for this reason.
+\subsection{Learning the noise of a Kalman filter}
+A second line of work keeps a model-based filter and learns its noise. Brossard \emph{et al.} \cite{brossard2020aiimu} train a convolutional network that maps raw IMU signals to the covariance of zero-velocity pseudo-measurements in a Kalman filter for wheeled-vehicle dead reckoning, and report about 1.1\% translational error on KITTI from the IMU alone. Levy and Klein \cite{levy2025anukf} regress the process noise covariance of an unscented Kalman filter with a network (ProcessNet) for INS/DVL fusion on an underwater vehicle. Chen and Pan \cite{chen2023survey} survey further networks that predict measurement or process noise for INS/GNSS fusion, and networks that generate pseudo-GNSS measurements during outages. KalmanNet \cite{revach2022kalmannet} goes further and learns the Kalman gain directly with a recurrent network when the dynamics are only partially known. Deep Kalman filters \cite{krishnan2015dkf} learn the transition and emission models themselves. Wu \emph{et al.} \cite{wu2026mamba2ekf} are the closest use of Mamba in this line: a Mamba-2 network reads the innovation sequence of a continuous-discrete EKF and predicts the time-varying measurement noise variance for bearings-only UAV tracking.
 
-\textbf{D. Learned dynamics and sequence models.} Recurrent networks such as LSTM and GRU, convolutional networks with dilated receptive fields, and Transformers are standard tools for time series. Latent dynamics models learn to predict future observations from history. Hafner et al. \cite{hafner2020} used such models for control. Sequence models have rarely been used to predict the sensor stream of a localization filter and to convert the prediction error into filter noise.
+These methods map sensor signals or innovations directly to covariances or gains, so the network must learn the filter's noise model end to end. None of the surveyed works trains a model to predict the sensor stream itself and uses the prediction error as a filter-independent signal of disturbance.
 
-\textbf{E. State space models.} Mamba \cite{gu2023mamba} is a selective state space model. It processes long sequences in linear time and has an O(1) recurrent form for streaming. This property matters for onboard inference on modest hardware, where per-tick cost must stay bounded.
+\subsection{Learned dynamics and prediction-error anomaly detection}
+World models learn to predict future observations from history and action: Ha and Schmidhuber \cite{ha2018worldmodels} combine a variational encoder with a recurrent predictor, and Hafner \emph{et al.} \cite{hafner2020dreamer} plan in a learned latent space. KalMamba \cite{becker2024kalmamba} uses Mamba to produce the parameters of a latent linear-Gaussian model for reinforcement learning. These models are used for planning and control, not for localization. In robot anomaly detection, Park \emph{et al.} \cite{park2018lstmvae} flag faults when an LSTM variational autoencoder fails to reconstruct multimodal sensor data, and Malhotra \emph{et al.} \cite{malhotra2015lstm} flag anomalies from the error of a stacked LSTM that predicts the next values of a time series. Our detector follows the prediction-error idea, but feeds the error into the noise model of a localization filter instead of raising an alarm.
 
-\textbf{F. Research gap.} Adaptive filters use short-term innovation statistics. Learned dynamics models are mostly used for planning and control. The use of a long-context, low-cost sequence model to adapt the noise of a multi-sensor localization filter has not been studied in a controlled way. This paper addresses that gap.
+\subsection{State-space sequence models}
+Mamba \cite{gu2023mamba} makes the parameters of a structured state-space model depend on the input, which lets it select what to keep in its state. It trains with a parallel scan, runs in linear time in sequence length, and has a recurrent form with constant cost per step. For a fixed-rate sensor stream on embedded hardware this is preferable to a Transformer, whose attention cost grows with the window. Zhang \emph{et al.} \cite{zhang2025mambaio} apply Mamba to pedestrian inertial odometry, using a Mamba branch for the low-frequency band of the IMU signal and a convolutional branch for the high-frequency band, and regress displacement end to end without a filter. Shaj \emph{et al.} \cite{shaj2026kla} show that the Kalman update in information form can be computed by an associative scan, which gives a sequence-mixing layer with explicit belief uncertainty; they evaluate it on language and state-tracking tasks, not on physical robots.
+
+\subsection{Agricultural localization and alternative methods}
+Reitbauer and Schmied \cite{reitbauer2021} fuse RTK-GNSS, an IMU and wheel-speed sensors in an ESEKF for tracked agricultural vehicles, with a slip-aware odometry model, and bridge simulated 30\,s GNSS outages with sub-decimetre horizontal error. RTK-GNSS gives centimetre-level absolute position when fixed, but it needs a base station or correction service and loses its fix under canopy. Visual SLAM systems such as ORB-SLAM3 \cite{campos2021orbslam3} and RTAB-Map \cite{labbe2019rtabmap} need no GNSS but suffer from lighting changes and repetitive, featureless crop rows. LiDAR-inertial methods such as LIO-SAM \cite{shan2020liosam} and FAST-LIO2 \cite{xu2022fastlio2} are robust to lighting but degrade on sparse, repetitive crop geometry. Factor-graph smoothers such as iSAM2 \cite{kaess2012isam2} with IMU preintegration \cite{forster2017preintegration} handle outliers and delayed measurements better than a filter at higher compute cost. These methods use different sensors and assumptions, so they are not drop-in replacements for the planar ESEKF, and we compare them only on identical trajectories and ground truth.
+
+\subsection{Summary and research gap}
+Table~\ref{tab:lit} summarises the closest works. Within the literature surveyed here, we found (a) learned models that adapt Kalman filter covariances, but from raw signals or innovations rather than from the error of a sensor-prediction model; (b) Mamba used for end-to-end inertial odometry and for innovation-based noise estimation in UAV tracking, but not for sensor-mismatch detection in mobile-robot localization; and (c) agricultural case studies of GNSS-outage bridging, but no public benchmark of wheel slip and GNSS degradation for agricultural robots. The gap this work addresses is a filter-independent, temporally integrated disturbance signal, obtained from a low-cost sequence model, that adapts a multi-sensor ESEKF per sensor, evaluated under agricultural disturbances. This survey is not exhaustive, and the novelty claim is limited to that combination.
+
+\begin{table*}[t]
+\centering
+\caption{Summary of the closest related work}
+\label{tab:lit}
+\small
+\begin{tabular}{@{}L{3.3cm}L{4.0cm}L{4.6cm}L{4.6cm}@{}}
+\toprule
+Work & Method & Key finding & Limitation for this problem \\
+\midrule
+IAE / Sage--Husa \cite{mohamed1999,sage1969} & Noise estimated from innovation statistics & Online adaptation with no training data & Instantaneous signal; confounds faults, model error and manoeuvres \\
+Wagner \emph{et al.} \cite{wagner2023ugv} & Stepwise inflation of wheel-odometry covariance on Mahalanobis distance & Rejects slip on an off-road UGV & Thresholded residual; depends on the current state being right \\
+AI-IMU \cite{brossard2020aiimu} & CNN maps raw IMU to pseudo-measurement covariance & $\approx$1.1\% translational error on KITTI, IMU only & Learns covariances end to end; no explicit mismatch signal \\
+ANUKF \cite{levy2025anukf} & Network regresses UKF process noise & Adaptive $Q$ for INS/DVL fusion & Needs domain-specific training data; underwater, not ground \\
+KalmanNet \cite{revach2022kalmannet} & RNN learns the Kalman gain & Robust to partially known dynamics & Replaces the gain; loses explicit, interpretable noise model \\
+Mamba-2 CD-EKF \cite{wu2026mamba2ekf} & Mamba-2 on innovations predicts measurement noise & Adaptive $R$ for bearings-only tracking & Innovation-driven; target tracking, not localization \\
+MambaIO / FDIO \cite{zhang2025mambaio} & Frequency-decoupled Mamba inertial odometry & First Mamba inertial odometry; low trajectory error & End-to-end regression; no filter or uncertainty \\
+KLA \cite{shaj2026kla} & Kalman update as parallel scan & SSM layer with explicit belief uncertainty & Evaluated on language and state tracking, not robots \\
+LSTM-VAE \cite{park2018lstmvae} & Reconstruction-error anomaly detector & Detects robot execution faults from multimodal data & Alarm only; not coupled to estimation \\
+Reitbauer \& Schmied \cite{reitbauer2021} & ESEKF with slip-aware odometry for tracked vehicles & Sub-decimetre error over 30\,s GNSS outages & Fixed noise model; tracked, not wheeled; uses RTK \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{System Architecture}
+\label{sec:arch}
+
+Fig.~\ref{fig:arch} shows the data flow. A history buffer samples commands and sensor readings on a fixed grid with zero-order hold, so the model sees the same inputs online and offline. The Mamba model predicts the next IMU and wheel readings from this history. The mismatch estimator normalises the prediction error, squares it and smooths it per channel group. The adaptation module converts the smoothed scores into scale factors $s_Q$, $s_{R,\text{wheel}}$ and $s_{R,\text{gnss}}$, each at least 1 and capped. The adaptive ESEKF fuses IMU, wheel odometry and GNSS with the scaled noise and publishes the fused pose and velocity. Ground truth is used for evaluation only and is never fed back into estimation.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, minimum height=7mm, minimum width=13mm, inner sep=2pt},
+  sens/.style={box, fill=gray!12},
+  arr/.style={-{Stealth[length=1.6mm]}, thin}]
+\node[sens] (imu) at (0,0.85) {IMU 100\,Hz};
+\node[sens] (enc) at (0,0) {Wheels 50\,Hz};
+\node[sens] (cmd) at (0,-0.85) {Commands};
+\node[sens] (gnss) at (0,-2.2) {GNSS 10\,Hz};
+\node[box] (hb) at (2.05,0) {History\\buffer};
+\node[box] (mamba) at (3.95,0) {Mamba\\predictor};
+\node[box] (mism) at (5.85,0) {Mismatch\\score};
+\node[box] (ua) at (5.85,-2.2) {Noise scales\\$s_Q,\ s_R$};
+\node[box, fill=gray!25] (esekf) at (3.95,-2.2) {Adaptive\\ESEKF};
+\node[box] (out) at (2.05,-3.35) {Pose, velocity};
+\draw[arr] (imu.east) -- (hb.west);
+\draw[arr] (enc) -- (hb);
+\draw[arr] (cmd.east) -- (hb.west);
+\draw[arr] (hb) -- (mamba);
+\draw[arr] (mamba) -- (mism);
+\draw[arr] (mism) -- node[right, font=\tiny, align=left] {smoothed\\per group} (ua);
+\draw[arr] (ua) -- (esekf);
+\draw[arr] (gnss) -- (esekf);
+\draw[arr] (esekf.south) |- (out.east);
+\end{tikzpicture}
+\caption{Proposed architecture. The Mamba predictor sees only commands and sensor history, never the filter state. The measured IMU and wheel readings also go to the mismatch score and to the ESEKF (not drawn).}
+\label{fig:arch}
+\end{figure}
+
+\section{Robot and Motion Model}
+\label{sec:robot}
+
+The target platform is a four-wheeled agricultural rover that drives along crop rows at 0.5 to 2\,m/s with an IMU, wheel encoders and GNSS. A four-wheel skid-steer or four-wheel-drive layout is preferred for traction and ground clearance; skid steering also produces large slip in turns, which is a useful disturbance for this study. The choice between skid and Ackermann steering, and the platform's dimensions, mass and inertia, are still to be measured or chosen. The current simulation uses a two-wheel differential-drive robot with a rear caster, an IMU (100\,Hz), GPS (10\,Hz) and diff-drive wheel odometry (50\,Hz). Frames follow ROS REP-103 and REP-105.
+
+The estimator uses planar kinematics: body speed $v$ and yaw rate $\omega$ from the mean and difference of left and right wheel speeds and the track width. The ESEKF state is planar position, yaw, forward speed, gyro bias and accelerometer bias. Pitch and roll are not in the state; the IMU's forward acceleration is gravity-compensated by removing $g\sin\theta$, which is an accepted approximation on mild slopes and is to be quantified on rough terrain. Wheel--ground interaction is simulated with a Coulomb friction coefficient on a seeded heightmap with low-friction slip zones. This is not a soil model: sinkage, compaction and mud rheology are not represented, and terramechanics models are left to later work.
 
 \section{Proposed Method}
 \label{sec:method}
 
-\textbf{A. Planar ESEKF.} The filter estimates planar pose and velocity from IMU, wheel odometry and GPS. The IMU is first gravity-compensated. The forward acceleration removes $g\sin(\text{pitch})$, and body rates give the heading rate. Wheel odometry and GPS enter as measurements. Each sensor group has a nominal noise level that comes from the simulated sensor specifications.
+\subsection{Mamba sensor-prediction model}
+A Mamba network observes a window of $L$ samples of commands, IMU and wheel readings and predicts the next IMU and wheel readings. It is trained on nominal driving only. Two backends share one parameter layout: a fused CUDA kernel for training and a pure-PyTorch selective scan for CPU inference. A streaming mode performs one constant-cost recurrent update per sample.
 
-\textbf{B. Mamba dynamics model.} A Mamba network observes a sliding window of $L$ samples. Its inputs are the IMU, wheel, GPS and command channels. It predicts the next sensor readings. Two backends share one parameter layout: a fused CUDA kernel for training and a pure-PyTorch selective scan for CPU deployment. A streaming mode performs one O(1) recurrent update per sample.
-
-\textbf{C. Mismatch detection.} For each channel, the prediction residual is normalised by its nominal standard deviation and squared. An exponential moving average smooths the result, so nominal behaviour gives a score near 1. A group whose mean score exceeds a threshold $\tau$ has its noise inflated linearly with gain $k$, clipped to a maximum scale:
+\subsection{Mismatch score}
+For each channel $c$, the prediction error $e_c$ is normalised by its standard deviation $\sigma_c$ on held-out nominal data, squared, and smoothed with an exponential moving average, so that nominal behaviour gives a score near 1:
 \begin{equation}
-s_g = \min\left(s_{\max},\; 1 + k\,\max\left(0,\; \bar{\sigma}_g - \tau\right)\right)
+m_c(t) = (1-\alpha)\,m_c(t-1) + \alpha\,\bigl(e_c(t)/\sigma_c\bigr)^2 .
 \end{equation}
-Here $\bar{\sigma}_g$ is the mean smoothed score of group $g$. The scale $s_g$ multiplies the process noise (for the wheel-odometry channel) or the measurement noise (for the IMU or GPS channel) before each filter update.
+The group score $\bar m_g$ is the mean over the channels of group $g$ (IMU or wheel).
 
-\textbf{D. Training and tuning.} The model is trained on nominal runs only. Thresholds and gains are tuned on held-out tuning runs and never on evaluation runs. Every learned method uses the same detector grid, and the NIS baseline uses the same threshold and gain grid, so no method is tuned more carefully than another.
+\subsection{Sensor-specific noise adaptation}
+A group whose score exceeds a threshold $\tau$ has its noise inflated linearly with gain $k$, clipped to a maximum scale:
+\begin{equation}
+s_g = \min\bigl(s_{\max},\; 1 + k\,\max(0,\; \bar m_g - \tau)\bigr).
+\end{equation}
+IMU mismatch scales the process noise $Q$, because the IMU drives propagation. Wheel mismatch scales the wheel-odometry measurement noise $R_\text{wheel}$, because slip corrupts that measurement. GNSS is not yet covered by the predictor, so $s_{R,\text{gnss}}$ remains at 1 in the current design. Whether this separation of $Q$ and $R$ is correct is one of the questions the experiments test.
 
-\textbf{E. Inference cost.} Inference cost is measured on the target hardware with one CPU thread. The streaming form is compared against the windowed form.
+\subsection{Training and tuning}
+Recordings are split by world seed into training (nominal driving), tuning and evaluation sets that share no seeds. The threshold and gain are tuned on the tuning set only. Every learned predictor uses the same detector grid, and the NIS baseline uses the same threshold and gain law, so only the anomaly signal differs between them. The planned extension learns the filter's nominal noise per sensor from nominal recordings instead of setting it by hand.
 
-\section{Experiments and Results}
+\section{Experimental Design}
 \label{sec:experiments}
 
-\textbf{A. Setup.} Experiments run in Gazebo Harmonic on seeded generated terrains with a differential-drive robot. Three disjoint sets of simulated runs are used: training (nominal driving), tuning (hyperparameter selection) and evaluation. Disturbances are wheel slip, GPS degradation, sensor faults and a mixed scenario. Each scenario is injected offline with five injection seeds. Clean runs are also scored to measure false alarms.
+\subsection{Scenarios}
+All scenarios use the same robot, the same seeded terrain generator and the same sensor noise models (Table~\ref{tab:scen}). Injected disturbances use the same code path as the online disturbance injector, so injected and physical disturbances are scored by the same metrics. Physical slip zones are labelled from ground truth.
 
-\textbf{B. Metrics.} Position RMSE and maximum error, yaw error, nominal RMSE, peak error during a disturbance, recovery time, and detection latency. Recovery means the error stays below $\max(2\times$ pre-disturbance RMSE$,\ 0.5\,\text{m})$ for 1\,s. Detection means noise inflation is sustained for 0.5\,s.
+\begin{table}[t]
+\centering
+\caption{Experimental scenarios}
+\label{tab:scen}
+\footnotesize
+\begin{tabular}{@{}L{2.1cm}L{3.1cm}L{2.5cm}@{}}
+\toprule
+Scenario & Simulation & Evaluation \\
+\midrule
+Dry soil & Gentle terrain, base friction & Nominal RMSE, drift \\
+Wet-soil slip & Low-friction zones on the path & Slip-period error, recovery \\
+Mud slip & Lower friction plus speed-dependent slip & Peak error, missed detections \\
+Rough terrain & High-amplitude heightmap with bumps & Pitch/roll effect on planar model \\
+GNSS degradation & Injected GNSS noise and bias for a window & Error, GNSS rejection rate \\
+GNSS outage & GNSS dropped for a window & Drift, recovery after reacquisition \\
+Slip during outage & Slip zone inside a GNSS outage & Joint detection and recovery \\
+Combined & Slip and GNSS degradation together & Joint detection and recovery \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-\textbf{C. Baselines.} Fixed ESEKF, chi-squared robust ESEKF, NIS-adaptive ESEKF, IAE-ESEKF, Sage-Husa AKF, and MLP, TCN, GRU, LSTM and Transformer predictors with the same detector, plus an oracle that knows the disturbance labels.
+\subsection{Baselines}
+The seven localization approaches are RTK-GNSS (simulated with fix, float and no-fix states), visual SLAM (ORB-SLAM3 or RTAB-Map), LiDAR SLAM (LIO-SAM or FAST-LIO2), a factor-graph smoother (GTSAM with IMU preintegration and GNSS factors), the fixed-noise ESEKF, a residual-based adaptive ESEKF (NIS, IAE and Sage--Husa variants), and the proposed Mamba-assisted ESEKF. Within the learned family, the Mamba predictor is compared with MLP, temporal convolutional, GRU, LSTM and Transformer predictors behind the same detector, and with an oracle that knows the disturbance labels. Visual and LiDAR SLAM need camera and 3D LiDAR simulation and are planned on a Linux machine; they do not block the filter comparison.
 
-\textbf{D. Statistics.} Recordings are the independent units. Analysis uses bootstrap confidence intervals and a significance level of 0.05. Ten or more evaluation recordings are targeted.
+\subsection{Metrics}
+Position RMSE and MAE, heading error, forward-speed error, drift per metre travelled and during GNSS outage, recovery time (error held below $\max(2\times$ pre-disturbance RMSE$,\,0.5\,\text{m})$ for 1\,s), detection delay (noise inflation sustained for 0.5\,s), false-positive and false-negative rates, normalised prediction error per channel, inference latency on target hardware, and CPU, GPU and memory use. Thresholds are fixed in the experiment file and reported with every result.
 
-\textbf{E. Results.} \emph{[Pending: the paper experiment has not yet been run. Tables for the comparison, ablation, context-length, model-size, state-size and threshold studies, and the latency benchmark, will be inserted here from the analysis output.]}
+\subsection{Statistics}
+Recordings are the independent units. Results are reported with cluster-bootstrap confidence intervals over recordings and Wilcoxon signed-rank tests at a 0.05 significance level, with ten or more evaluation recordings per scenario.
+
+\subsection{Results}
+\emph{[Pending: no trained model exists yet, so the adaptive filter currently runs at nominal scale. Tables for the comparison, ablation, context-length, model-size, state-size and threshold studies, and the latency benchmark, will be inserted from the analysis output. Negative results will be reported.]}
+
+\section{Implementation Status and Open Questions}
+\label{sec:status}
+
+Implemented: the planar ESEKF, the two-wheel simulated robot with IMU and GPS, seeded terrain with slip zones, ground truth, the disturbance injector, the Mamba inference path and its scaling into the filter, and the offline evaluation metrics. Not yet implemented: the four-wheel rover, the residual-based adaptive filter outside the experiment scripts, the RTK, SLAM and factor-graph baselines, and a trained model.
+
+Open questions are whether the capped linear mapping from mismatch to noise is adequate or should be learned; how to extend the mismatch detector to GNSS so its errors can be isolated; whether Mamba outperforms residual-based adaptation and GRU, LSTM or Transformer predictors at equal latency; whether the full system runs in real time on an embedded target such as a Raspberry Pi; whether friction-coefficient slip is realistic enough; and why simulated odometry reads about 20\% high on flat ground, which must be explained before it is used as a baseline.
 
 \section{Conclusion and Future Work}
 \label{sec:conclusion}
 
-We presented a Mamba-assisted adaptive ESEKF that uses the prediction error of a latent dynamics model to scale filter noise. \emph{[Conclusion to be finalised once the experimental results are available.]} Future work includes the real-robot phase on a Raspberry Pi with IMU, wheel encoders and GPS, and online training of the dynamics model.
+We proposed a Mamba-assisted adaptive ESEKF for agricultural ground robots, in which a sensor-prediction model provides a filter-independent, temporally smoothed disturbance signal that scales the filter's process and measurement noise per sensor. The literature survey places this between residual-based adaptive filters and networks that learn filter noise end to end. \emph{[Conclusion to be finalised once results are available.]} Future work includes the four-wheel rover model, learned nominal noise, GNSS mismatch detection, a soil-aware slip model, and validation on a real robot with IMU, wheel encoders and GNSS.
 
-\begin{thebibliography}{1}
-
-\bibitem{sola2017}
-J.~Sola, ``Quaternion kinematics for the error-state Kalman filter,'' arXiv:1711.02508, 2017.
+\begin{thebibliography}{99}
 
 \bibitem{kalman1960}
 R.~E.~Kalman, ``A new approach to linear filtering and prediction problems,'' \emph{J. Basic Eng.}, vol.~82, no.~1, pp.~35--45, 1960.
+
+\bibitem{sola2017}
+J.~Sol\`a, ``Quaternion kinematics for the error-state Kalman filter,'' arXiv:1711.02508, 2017.
 
 \bibitem{mehra1970}
 R.~K.~Mehra, ``On the identification of variances and adaptive Kalman filtering,'' \emph{IEEE Trans. Autom. Control}, vol.~15, no.~2, pp.~175--184, 1970.
@@ -107,11 +231,71 @@ A.~P.~Sage and G.~W.~Husa, ``Adaptive filtering with unknown prior statistics,''
 \bibitem{mohamed1999}
 A.~H.~Mohamed and K.~P.~Schwarz, ``Adaptive Kalman filtering for INS/GPS,'' \emph{J. Geodesy}, vol.~73, no.~4, pp.~193--203, 1999.
 
+\bibitem{wagner2023ugv}
+W.~J.~Wagner, I.~Blankenau, M.~DeLaTorre, A.~Purushottam, A.~Soylemezoglu \emph{et al.}, ``A robust localization solution for an uncrewed ground vehicle in unstructured outdoor GNSS-denied environments,'' arXiv:2309.02569, 2023.
+
+\bibitem{brossard2020aiimu}
+M.~Brossard, A.~Barrau, and S.~Bonnabel, ``AI-IMU dead-reckoning,'' \emph{IEEE Trans. Intell. Veh.}, vol.~5, no.~4, pp.~585--595, 2020.
+
+\bibitem{levy2025anukf}
+A.~Levy and I.~Klein, ``Adaptive neural unscented Kalman filter,'' arXiv:2503.05490, 2025.
+
+\bibitem{chen2023survey}
+C.~Chen and X.~Pan, ``Deep learning for inertial positioning: A survey,'' arXiv:2303.03757, 2023.
+
+\bibitem{revach2022kalmannet}
+G.~Revach, N.~Shlezinger, X.~Ni, A.~L.~Escoriza, R.~J.~G.~van~Sloun, and Y.~C.~Eldar, ``KalmanNet: Neural network aided Kalman filtering for partially known dynamics,'' \emph{IEEE Trans. Signal Process.}, vol.~70, pp.~1532--1547, 2022.
+
+\bibitem{krishnan2015dkf}
+R.~G.~Krishnan, U.~Shalit, and D.~Sontag, ``Deep Kalman filters,'' arXiv:1511.05121, 2015.
+
+\bibitem{wu2026mamba2ekf}
+H.~Wu, G.~Zeng, A.~Mehmood, Y.~Zhao, C.~Li, and M.~Yang, ``Mamba-2-based continuous-discrete extended Kalman filter for passive UAV bearings-only tracking with uncertain measurement noise,'' \emph{Drones}, vol.~10, no.~7, art.~533, 2026.
+
+\bibitem{ha2018worldmodels}
+D.~Ha and J.~Schmidhuber, ``World models,'' arXiv:1803.10122, 2018.
+
+\bibitem{hafner2020dreamer}
+D.~Hafner, T.~Lillicrap, J.~Ba, and M.~Norouzi, ``Dream to control: Learning behaviors by latent imagination,'' in \emph{Proc. ICLR}, 2020.
+
+\bibitem{becker2024kalmamba}
+P.~Becker, N.~Freymuth, and G.~Neumann, ``KalMamba: Towards efficient probabilistic state space models for RL under uncertainty,'' arXiv:2406.15131, 2024.
+
+\bibitem{park2018lstmvae}
+D.~Park, Y.~Hoshi, and C.~C.~Kemp, ``A multimodal anomaly detector for robot-assisted feeding using an LSTM-based variational autoencoder,'' \emph{IEEE Robot. Autom. Lett.}, vol.~3, no.~3, pp.~1544--1551, 2018.
+
+\bibitem{malhotra2015lstm}
+P.~Malhotra, L.~Vig, G.~Shroff, and P.~Agarwal, ``Long short term memory networks for anomaly detection in time series,'' in \emph{Proc. ESANN}, 2015.
+
 \bibitem{gu2023mamba}
 A.~Gu and T.~Dao, ``Mamba: Linear-time sequence modeling with selective state spaces,'' arXiv:2312.00752, 2023.
 
-\bibitem{hafner2020}
-D.~Hafner, T.~Lillicrap, J.~Ba and M.~Norouzi, ``Dream to control: Learning behaviors by latent imagination,'' in \emph{Proc. ICLR}, 2020.
+\bibitem{zhang2025mambaio}
+S.~Zhang, L.~Wu, W.~Cao, L.~Zheng, and Y.~Yang, ``MambaIO: Global-coordinate inertial odometry for pedestrians via multi-scale frequency-decoupled modeling,'' arXiv:2511.15645, 2025. (Later versions titled ``FDIO: Frequency decomposed inertial odometry.'')
+
+\bibitem{shaj2026kla}
+V.~Shaj, C.~Barker, A.~Scannell, A.~Szecsenyi, E.~J.~Crowley, and A.~Storkey, ``Kalman linear attention: Parallel Bayesian filtering for efficient language modelling and state tracking,'' in \emph{Proc. ICML}, 2026; arXiv:2602.10743.
+
+\bibitem{reitbauer2021}
+E.~Reitbauer and C.~Schmied, ``Bridging GNSS outages with IMU and odometry: A case study for agricultural vehicles,'' \emph{Sensors}, vol.~21, no.~13, art.~4467, 2021.
+
+\bibitem{campos2021orbslam3}
+C.~Campos, R.~Elvira, J.~J.~G.~Rodr\'iguez, J.~M.~M.~Montiel, and J.~D.~Tard\'os, ``ORB-SLAM3: An accurate open-source library for visual, visual-inertial, and multimap SLAM,'' \emph{IEEE Trans. Robot.}, vol.~37, no.~6, pp.~1874--1890, 2021.
+
+\bibitem{labbe2019rtabmap}
+M.~Labb\'e and F.~Michaud, ``RTAB-Map as an open-source lidar and visual simultaneous localization and mapping library for large-scale and long-term online operation,'' \emph{J. Field Robot.}, vol.~36, no.~2, pp.~416--446, 2019.
+
+\bibitem{shan2020liosam}
+T.~Shan, B.~Englot, D.~Meyers, W.~Wang, C.~Ratti, and D.~Rus, ``LIO-SAM: Tightly-coupled lidar inertial odometry via smoothing and mapping,'' in \emph{Proc. IEEE/RSJ IROS}, 2020, pp.~5135--5142.
+
+\bibitem{xu2022fastlio2}
+W.~Xu, Y.~Cai, D.~He, J.~Lin, and F.~Zhang, ``FAST-LIO2: Fast direct LiDAR-inertial odometry,'' \emph{IEEE Trans. Robot.}, vol.~38, no.~4, pp.~2053--2073, 2022.
+
+\bibitem{kaess2012isam2}
+M.~Kaess, H.~Johannsson, R.~Roberts, V.~Ila, J.~J.~Leonard, and F.~Dellaert, ``iSAM2: Incremental smoothing and mapping using the Bayes tree,'' \emph{Int. J. Robot. Res.}, vol.~31, no.~2, pp.~216--235, 2012.
+
+\bibitem{forster2017preintegration}
+C.~Forster, L.~Carlone, F.~Dellaert, and D.~Scaramuzza, ``On-manifold preintegration for real-time visual-inertial odometry,'' \emph{IEEE Trans. Robot.}, vol.~33, no.~1, pp.~1--21, 2017.
 
 \end{thebibliography}
 
