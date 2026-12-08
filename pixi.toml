@@ -6,7 +6,6 @@ platforms = [
   "osx-64",
   "linux-64",
   "linux-aarch64",
-  { name = "linux-64-cuda", platform = "linux-64", cuda = "13" },
 ]
 
 [dependencies]
@@ -19,7 +18,9 @@ cmake = "*"
 pkg-config = "*"
 make = "*"
 python = "3.12.*"
-pytorch = "*"
+# CPU build: the live nodes run the pure-PyTorch backend (0.5 ms/tick streaming).
+# GPU training and experiments use the system Python instead (scripts/py.sh).
+pytorch = { version = "*", build = "cpu*" }
 numpy = "*"
 pillow = "*"
 pytest = "*"
@@ -38,20 +39,7 @@ RMW_IMPLEMENTATION = "rmw_cyclonedds_cpp"
 scripts = ["scripts/activate.sh"]
 
 # Each environment gets its own build/install tree so the installed entry points
-# use that environment's Python (e.g. CUDA PyTorch in `cuda`).
+# use that environment's Python.
 [tasks]
 build = "colcon build --symlink-install --build-base build/$PIXI_ENVIRONMENT_NAME --install-base install/$PIXI_ENVIRONMENT_NAME --cmake-args -DCMAKE_BUILD_TYPE=Release"
 test = "colcon test --build-base build/$PIXI_ENVIRONMENT_NAME --install-base install/$PIXI_ENVIRONMENT_NAME && colcon test-result --test-result-base build/$PIXI_ENVIRONMENT_NAME --verbose"
-
-[feature.cuda]
-platforms = ["linux-64-cuda"]
-
-[feature.cuda.dependencies]
-pytorch-gpu = "*"
-cuda-version = "13.*"
-mamba-ssm = "*"
-# cuda.h for the Triton kernels mamba_ssm JIT-compiles (streaming step)
-cuda-cudart-dev = "*"
-
-[environments]
-cuda = ["cuda"]

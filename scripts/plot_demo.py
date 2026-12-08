@@ -1,6 +1,6 @@
 """Figure of a recorded demo run (demo.launch.py bag_out:=...).
 
-    pixi run -e cuda python scripts/plot_demo.py bags/demo/run -o results/demo/run.png
+    pixi run python scripts/plot_demo.py bags/demo/run -o results/demo/run.png
 
 Top-down paths (ground truth, fixed ESEKF, Mamba-AESEKF), position error over time
 with the injected disturbances shaded, and the noise scales Mamba applied.

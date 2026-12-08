@@ -4,7 +4,8 @@ Use on the target hardware (e.g. the Raspberry Pi) to check the model fits
 the tick budget. Without --model a randomly initialised model of the given
 size is benchmarked.
 
-    ros2 run mamba_ekf benchmark_model --device cpu --window 100
+    ros2 run mamba_ekf benchmark_model --device cpu --window 100   # on the robot
+    scripts/py.sh benchmark_model --device cuda                    # GPU, system Python
 """
 
 import argparse

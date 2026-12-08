@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Side-by-side demo (ESEKF vs Mamba-AESEKF) in Gazebo + RViz with a working GL setup.
 #
-#   pixi run -e cuda bash scripts/demo.sh worlds/eval/terrain_211.sdf 211 [extra launch args]
+#   pixi run bash scripts/demo.sh worlds/eval/terrain_211.sdf 211 [extra launch args]
 #
 # Renders on the NVIDIA GPU when there is one (PRIME offload: the integrated GPU's GLX
 # fails under XWayland here) and keeps ROS 2 / Gazebo traffic on loopback.

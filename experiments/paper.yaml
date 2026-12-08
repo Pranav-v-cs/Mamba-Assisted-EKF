@@ -1,8 +1,7 @@
 # Paper experiments: comparison, ablation and sensitivity studies, multi-seed.
 #
-#   pixi shell -e cuda
-#   ros2 run mamba_ekf run_experiment experiments/paper.yaml -o results/paper
-#   ros2 run mamba_ekf analyze_experiment results/paper        # re-run analysis only
+#   scripts/py.sh run_experiment experiments/paper.yaml -o results/paper   # system Python, GPU
+#   scripts/py.sh analyze_experiment results/paper        # re-run analysis only
 #
 # Stages: train -> tune -> eval -> latency -> analyze. Everything is cached by content
 # hash under the output directory: rerunning only computes what is missing or whose

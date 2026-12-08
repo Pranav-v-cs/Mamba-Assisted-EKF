@@ -88,20 +88,26 @@ an injected event.
 
 ## Environments
 
-| env       | platforms         | PyTorch | Mamba backend                |
-|-----------|-------------------|---------|------------------------------|
-| `default` | linux, macOS      | CPU     | `ref` (pure PyTorch)         |
-| `cuda`    | linux-64 + NVIDIA | CUDA 13 | `cuda` (mamba_ssm) or `ref`  |
+Two Python environments, split by what needs ROS:
 
-Checkpoints are interchangeable between backends, so a model trained on a GPU runs
-on a CPU-only robot. Each environment builds into its own `build/<env>` and
-`install/<env>`, and `pixi run` / `pixi shell` source the matching workspace
-automatically.
+| environment          | used for                                                   | PyTorch | Mamba backend               |
+|----------------------|------------------------------------------------------------|---------|-----------------------------|
+| pixi `default`       | Gazebo, data collection, `bag_to_npz`, live nodes and demo | CPU     | `ref` (pure PyTorch)        |
+| system Python        | training, experiments, offline evaluation, benchmarks      | CUDA    | `cuda` (mamba_ssm) or `ref` |
+
+The ROS side (robostack) is Python 3.12; training and experiments are ROS-free and run
+under the system Python through [scripts/py.sh](scripts/py.sh), which needs PyTorch
+with CUDA, `mamba_ssm`, numpy, scipy, pandas, matplotlib and pyyaml installed there
+(set `MAMBA_EKF_PYTHON` to use another interpreter). Checkpoints and `.npz`
+recordings are interchangeable between the two, so a model trained on the GPU runs in
+the CPU-only live nodes (streaming inference is about 0.5 ms per tick on a laptop
+CPU). `pixi run` / `pixi shell` source the colcon workspace in `install/default`.
 
 ```bash
-pixi run -e cuda build
-pixi run -e cuda test                     # or: pixi run -e cuda python -m pytest src/mamba_ekf/test
-pixi shell -e cuda                        # workspace is sourced; ros2 run ... works
+pixi run build
+pixi run test                             # ROS side; GPU tests are skipped (CPU PyTorch)
+scripts/py.sh pytest src/mamba_ekf/test   # full suite on the system Python, GPU included
+pixi shell                                # workspace is sourced; ros2 run ... works
 ```
 
 ## Experiment workflow
@@ -120,7 +126,7 @@ pixi shell -e cuda                        # workspace is sourced; ros2 run ... w
    `scenario:=wheel_slip` also injects online and records `/disturbed/*`).
 2. **Train** the dynamics model (windows overlapping labelled disturbances are skipped):
    ```bash
-   ros2 run mamba_ekf train_dynamics data/train/*.npz -o models/dynamics.pt
+   scripts/py.sh train_dynamics data/train/*.npz -o models/dynamics.pt
    ```
 3. **Run live** next to the simulator, optionally with a scenario from
    [config/scenarios](src/mamba_ekf/config/scenarios) (`wheel_slip`, `gps_degradation`,
@@ -142,11 +148,11 @@ pixi shell -e cuda                        # workspace is sourced; ros2 run ... w
 4. **Evaluate** baseline vs adaptive offline on identical inputs (table, `metrics.json`,
    per-run plots):
    ```bash
-   ros2 run mamba_ekf evaluate_localization data/eval_slip/*.npz --model models/dynamics.pt -o results/
+   scripts/py.sh evaluate_localization data/eval_slip/*.npz --model models/dynamics.pt -o results/
    ```
 5. **Check inference cost** on the target hardware (e.g. the Raspberry Pi):
    ```bash
-   ros2 run mamba_ekf benchmark_model --model models/dynamics.pt --device cpu --threads 1
+   scripts/py.sh benchmark_model --model models/dynamics.pt --device cpu --threads 1
    ```
    Use `mode:=stream` (O(1) recurrent step per tick) when window mode is too slow.
 
@@ -174,8 +180,8 @@ tunes, evaluates, benchmarks and analyses it (stages `train → tune → eval �
 analyze`):
 
 ```bash
-ros2 run mamba_ekf run_experiment experiments/paper.yaml -o results/paper
-ros2 run mamba_ekf analyze_experiment results/paper          # re-run the analysis only
+scripts/py.sh run_experiment experiments/paper.yaml -o results/paper
+scripts/py.sh analyze_experiment results/paper          # re-run the analysis only
 ```
 
 The worker count defaults to what free memory allows (about 1.5 GB per worker, 4 GB kept
@@ -232,6 +238,6 @@ sensor data, never on the filter state, so a whole recording is predicted at onc
 checks this against tick-by-tick inference. Latency is measured separately, per tick.
 
 Single models can also be trained by hand:
-`ros2 run mamba_ekf train_dynamics data/train/*.npz --arch gru --seed 1 -o models/gru_s1.pt`
+`scripts/py.sh train_dynamics data/train/*.npz --arch gru --seed 1 -o models/gru_s1.pt`
 (`--arch` ∈ mamba, gru, lstm, transformer, tcn, mlp; `--drop-features cmd_v,cmd_w` for
 input ablations).
