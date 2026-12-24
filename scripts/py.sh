@@ -19,6 +19,8 @@ declare -A modules=(
   [benchmark_model]=mamba_ekf.evaluation.benchmark
   [run_experiment]=mamba_ekf.experiments.runner
   [analyze_experiment]=mamba_ekf.experiments.analysis
+  [rosario_to_npz]=mamba_ekf.datasets.rosario
+  [rosario_stats]=mamba_ekf.datasets.stats
 )
 
 cmd=${1:-}
