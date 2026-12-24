@@ -217,6 +217,17 @@ def test_pseudo_commands_allow_features(tmp_path, source):
     assert data['features'].shape[1] == 6 and np.all(np.isfinite(data['features']))
 
 
+def test_cmd_absent_marks_recording_and_builds_features(tmp_path):
+    streams, _ = make_streams(duration=40.0)
+    rec = convert(streams, ConversionConfig(cmd_source='absent'))
+    assert not rec.has_commands and np.all(rec.cmd == 0) and len(rec.cmd_t) > 100
+    rec.save(tmp_path / 'r.npz', rate_hz=20.0)
+    back = Recording.load(tmp_path / 'r.npz')
+    assert back.has_commands is False
+    assert np.load(tmp_path / 'r.npz')['features'].shape[1] == 6
+    assert convert(streams, ConversionConfig(cmd_source='wheel')).has_commands
+
+
 # ------------------------------------------------------------------ bag reader
 def test_read_bag_without_rosbags_explains(monkeypatch):
     real_import = builtins.__import__

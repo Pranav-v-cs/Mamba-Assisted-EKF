@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import torch
 
-from mamba_ekf.features import task_from_checkpoint
+from mamba_ekf.features import COMMAND_FEATURES, FEATURES, task_from_checkpoint
 from mamba_ekf.mismatch import MismatchDetector
 from mamba_ekf.models import load_checkpoint
 from mamba_ekf.models.baselines import StreamingNotSupported
@@ -82,6 +82,23 @@ class MambaMonitor:
             except StreamingNotSupported as e:
                 raise ValueError(str(e)) from None
         self.reset()
+
+    @property
+    def uses_commands(self) -> bool:
+        """Whether any prediction depends on a command input (after the checkpoint's
+        input mask and, for multi-head models, each head's own input mask)."""
+        mask = self.input_mask.detach().cpu().numpy().astype(bool)
+        heads = getattr(self.model, 'masks', None)
+        if heads is not None:
+            mask = mask & heads.detach().cpu().numpy().astype(bool).any(axis=0)
+        return bool(mask[[FEATURES.index(f) for f in COMMAND_FEATURES]].any())
+
+    def check_recording(self, rec):
+        """Refuse recordings without logged commands if the model reads them."""
+        if not getattr(rec, 'has_commands', True) and self.uses_commands:
+            raise ValueError(f'{getattr(rec, "name", "recording")} has no logged commands '
+                             f'but this model (task {self.task.name!r}) uses them; use a '
+                             "no-command model, e.g. task 'consistency_nocmd'")
 
     def make_detector(self) -> MismatchDetector:
         return MismatchDetector(

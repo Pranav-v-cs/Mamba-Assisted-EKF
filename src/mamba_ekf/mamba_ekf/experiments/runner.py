@@ -275,6 +275,7 @@ def precompute_predictions(work: dict, out: Path, device: str, search_dirs, log=
         rec = load_episode(ep, search_dirs)
         features = {}
         for path, mon in targets.items():
+            mon.check_recording(rec)
             rate = mon.rate_hz or 20.0
             if rate not in features:
                 features[rate] = rec.features(rate)[1]

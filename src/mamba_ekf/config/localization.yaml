@@ -19,6 +19,12 @@ esekf_node:
     accel_bias_walk: 0.001
     wheel_v_std: 0.05
     wheel_w_std: 0.05
+    # Chosen on the tuning split (motor base) for a consistent filter (yaw NEES ~ 1):
+    # odometry scale errors grow with speed / turn rate, and a realistic initial
+    # gyro-bias uncertainty keeps early wheel yaw-rate errors from being learned as bias.
+    wheel_v_scale_std: 0.02
+    wheel_w_scale_std: 0.1
+    gyro_bias_init_std: 0.01
     gps_std: 1.0
 
 mamba_node:

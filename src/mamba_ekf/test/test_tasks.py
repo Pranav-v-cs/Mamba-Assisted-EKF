@@ -17,16 +17,17 @@ def heads_of(task):
             for h, m in zip(task.heads, task.head_masks())]
 
 
-def consistency_checkpoint(tmp_path, arch='mamba', window=10):
+def consistency_checkpoint(tmp_path, arch='mamba', window=10, task='consistency'):
     torch.manual_seed(0)
-    model = build_model(arch, len(FEATURES), len(CONSISTENCY.targets), backend='ref',
-                        heads=heads_of(CONSISTENCY), d_model=16, n_layers=1)
+    task_ = TASKS[task]
+    model = build_model(arch, len(FEATURES), len(task_.targets), backend='ref',
+                        heads=heads_of(task_), d_model=16, n_layers=1)
     rng = np.random.default_rng(0)
-    path = tmp_path / f'{arch}_consistency.pt'
+    path = tmp_path / f'{arch}_{task}.pt'
     save_checkpoint(path, model, rng.normal(size=6), rng.uniform(0.5, 2.0, 6),
-                    np.full(len(CONSISTENCY.targets), 0.05),
-                    extra={'rate_hz': 20.0, 'window': window, 'task': 'consistency',
-                           'targets': list(CONSISTENCY.targets), 'horizon': 0})
+                    np.full(len(task_.targets), 0.05),
+                    extra={'rate_hz': 20.0, 'window': window, 'task': task,
+                           'targets': list(task_.targets), 'horizon': 0})
     return str(path)
 
 
@@ -151,3 +152,25 @@ def test_lagged_linear_uses_history():
     va[0][150] = 1e3                                   # disturbed row: excluded
     masks[1][0][150] = True
     assert np.all(lagged_linear_mse(*args, lags=5, window=20) < 1e-6)
+
+
+def test_nocmd_task_and_command_guard(tmp_path):
+    from types import SimpleNamespace
+    nocmd = TASKS['consistency_nocmd']
+    assert nocmd.targets == CONSISTENCY.targets and nocmd.groups == CONSISTENCY.groups
+    assert not any(f.startswith('cmd') for h in nocmd.heads for f in h.inputs)
+    with_cmd = MambaMonitor(consistency_checkpoint(tmp_path), device='cpu')
+    without = MambaMonitor(consistency_checkpoint(tmp_path, task='consistency_nocmd'),
+                           device='cpu')
+    assert with_cmd.uses_commands and not without.uses_commands
+    no_cmds = SimpleNamespace(name='teleop', has_commands=False)
+    with pytest.raises(ValueError, match='no logged commands'):
+        with_cmd.check_recording(no_cmds)
+    without.check_recording(no_cmds)
+    with_cmd.check_recording(SimpleNamespace(name='auto', has_commands=True))
+    # the command values cannot reach a no-command model
+    x = np.random.default_rng(0).normal(size=(30, len(FEATURES)))
+    y = x.copy()
+    y[:, :2] = 1e3
+    assert np.allclose(without.predict_sequence(x), without.predict_sequence(y),
+                       equal_nan=True)

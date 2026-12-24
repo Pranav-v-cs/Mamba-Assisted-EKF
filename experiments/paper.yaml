@@ -108,7 +108,7 @@ models:
   linear:      {arch: linear, model: {lags: 20}}
 
   mamba_ar:      {base: mamba, task: autoregressive}
-  mamba_nocmd:   {base: mamba, drop_features: [cmd_v, cmd_w]}      # IMU <-> wheels only
+  mamba_nocmd:   {base: mamba, task: consistency_nocmd}           # IMU <-> wheels only (no commands)
   mamba_nowheel: {base: mamba, drop_features: [wheel_v, wheel_w]}  # gyro from commands only
   mamba_noimu:   {base: mamba, drop_features: [imu_ax, imu_wz]}    # wheels from commands only
 

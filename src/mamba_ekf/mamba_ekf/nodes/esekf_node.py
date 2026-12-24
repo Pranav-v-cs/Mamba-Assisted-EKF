@@ -5,6 +5,8 @@ Publishes:  fused odometry and the odom -> base_link transform.
 With use_adaptive=false it is the fixed-parameter baseline.
 """
 
+from dataclasses import fields
+
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Quaternion, TransformStamped
@@ -46,13 +48,8 @@ class ESEKFNode(Node):
             ('gps_origin_lat', float('nan')),     # ENU datum [deg]; NaN: the first fix
             ('gps_origin_lon', float('nan')),
             ('imu_gravity_compensation', True),   # see mamba_ekf.imu
-            ('gyro_noise', NoiseParams.gyro_noise),
-            ('accel_noise', NoiseParams.accel_noise),
-            ('gyro_bias_walk', NoiseParams.gyro_bias_walk),
-            ('accel_bias_walk', NoiseParams.accel_bias_walk),
-            ('wheel_v_std', NoiseParams.wheel_v_std),
-            ('wheel_w_std', NoiseParams.wheel_w_std),
-            ('gps_std', NoiseParams.gps_std),
+            # every NoiseParams field, so the node and offline experiments agree
+            *[(f.name, f.default) for f in fields(NoiseParams)],
         ])
         self.params = {param.name: param.value for param in p}
         noise = NoiseParams(**{k: self.params[k] for k in NoiseParams.__dataclass_fields__})

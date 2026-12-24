@@ -38,6 +38,10 @@ class Recording:
     # Simulator GPS datum (lat, lon [deg]) of the ground-truth frame's origin; NaN if
     # unknown. Lets evaluation place the estimate in the ground-truth frame exactly.
     gps_datum: np.ndarray = field(default_factory=lambda: np.full(2, np.nan))
+    # False when the robot's commands were not logged: ``cmd`` then holds placeholder
+    # zeros so features can be built, and only models that ignore the command inputs
+    # may be run on it (MambaMonitor.check_recording enforces this).
+    has_commands: bool = True
     name: str = ''
 
     # ----------------------------------------------------------------- features
@@ -94,4 +98,6 @@ class Recording:
         data = np.load(path, allow_pickle=False)
         kwargs = {f.name: data[f.name] for f in fields(cls) if f.name in data}
         kwargs['name'] = str(kwargs.get('name', '')) or Path(path).stem
+        if 'has_commands' in kwargs:
+            kwargs['has_commands'] = bool(kwargs['has_commands'])
         return cls(**kwargs)

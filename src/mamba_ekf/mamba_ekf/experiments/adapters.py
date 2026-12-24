@@ -182,6 +182,7 @@ class LearnedAdapter(Adapter):
 
     def prepare(self, rec, tick_t, features):
         super().prepare(rec, tick_t, features)
+        self.monitor.check_recording(rec)
         self.predicted = None
         if self.cache_file is not None and self.cache_file.exists():
             cached = np.load(self.cache_file)

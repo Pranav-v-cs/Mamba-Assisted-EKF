@@ -79,7 +79,16 @@ TASKS = {
         Head(('wheel_v', 'wheel_w'), _CMD + ('imu_ax', 'imu_wz')),
         Head(('imu_wz',), _CMD + ('wheel_v', 'wheel_w')),
     ), horizon=0),
+    # The same heads without the command inputs, for robots that do not log their
+    # commands (e.g. the teleoperated Rosario dataset): wheels from the IMU only, gyro
+    # from the wheels only. Sustained slip at constant speed is largely invisible to it
+    # (no acceleration either way); onsets, stops and turn-rate disagreement are not.
+    'consistency_nocmd': Task('consistency_nocmd', (
+        Head(('wheel_v', 'wheel_w'), ('imu_ax', 'imu_wz')),
+        Head(('imu_wz',), ('wheel_v', 'wheel_w')),
+    ), horizon=0),
 }
+COMMAND_FEATURES = ('cmd_v', 'cmd_w')
 
 
 def task_from_checkpoint(ckpt: dict) -> Task:

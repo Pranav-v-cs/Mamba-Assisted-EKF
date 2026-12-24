@@ -79,3 +79,20 @@ def test_update_reports_innovation_statistics():
     r = ekf.update_wheel(1.0, 0.0)
     assert r.innovation.shape == (2,) and r.S.shape == (2, 2)
     assert np.isclose(r.nis, r.innovation @ np.linalg.solve(r.S, r.innovation))
+
+
+def test_wheel_noise_grows_with_speed_and_turn_rate():
+    from mamba_ekf.esekf import NoiseParams, PlanarESEKF
+    base = NoiseParams(wheel_v_std=0.05, wheel_w_std=0.05)
+    scaled = NoiseParams(wheel_v_std=0.05, wheel_w_std=0.05, wheel_v_scale_std=0.02,
+                         wheel_w_scale_std=0.1)
+    r = {}
+    for name, noise in (('base', base), ('scaled', scaled)):
+        for w in (0.0, 1.0):
+            ekf = PlanarESEKF(noise)
+            r[name, w] = np.diag(ekf.update_wheel(2.0, w).R_nominal)
+    assert np.allclose(r['base', 0.0], r['base', 1.0])
+    assert np.isclose(r['scaled', 1.0][1], 0.05 ** 2 + 0.1 ** 2)
+    assert np.isclose(r['scaled', 0.0][1], 0.05 ** 2)
+    assert np.isclose(r['scaled', 0.0][0], 0.05 ** 2 + (0.02 * 2.0) ** 2)
+    assert np.isclose(PlanarESEKF(NoiseParams(gyro_bias_init_std=0.01)).P[4, 4], 1e-4)

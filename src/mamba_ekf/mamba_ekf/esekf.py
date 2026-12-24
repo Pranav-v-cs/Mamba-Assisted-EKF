@@ -37,6 +37,12 @@ class NoiseParams:
     accel_bias_walk: float = 1e-3     # m/s^3/sqrt(Hz)
     wheel_v_std: float = 0.05         # m/s
     wheel_w_std: float = 0.05         # rad/s
+    # Relative (scale-factor) error of wheel odometry: encoder radius and track-width
+    # calibration, skid in turns. Added in quadrature, so the wheel yaw rate is trusted
+    # less in sharp turns instead of turning its scale error into a gyro-bias estimate.
+    wheel_v_scale_std: float = 0.0    # fraction of |v|
+    wheel_w_scale_std: float = 0.0    # fraction of |w|
+    gyro_bias_init_std: float = 0.05  # rad/s, initial gyro-bias uncertainty
     gps_std: float = 1.0              # m, used when the fix carries no covariance
 
 
@@ -53,9 +59,11 @@ class UpdateResult:
 class PlanarESEKF:
 
     def __init__(self, noise: NoiseParams | None = None,
-                 initial_std=(10.0, 10.0, np.pi, 1.0, 0.05, 0.5)):
+                 initial_std=None):
         self.noise = noise or NoiseParams()
         self.x = np.zeros(N_STATE)
+        if initial_std is None:
+            initial_std = (10.0, 10.0, np.pi, 1.0, self.noise.gyro_bias_init_std, 0.5)
         self.P = np.diag(np.square(initial_std))
         self.last_gyro = 0.0          # latest raw gyro z, used by the wheel yaw-rate model
         self.q_scale = 1.0
@@ -106,7 +114,9 @@ class PlanarESEKF:
         H = np.zeros((2, N_STATE))
         H[0, V] = 1.0
         H[1, BG] = -1.0
-        R = np.diag([self.noise.wheel_v_std ** 2, self.noise.wheel_w_std ** 2])
+        n = self.noise
+        R = np.diag([n.wheel_v_std ** 2 + (n.wheel_v_scale_std * v_meas) ** 2,
+                     n.wheel_w_std ** 2 + (n.wheel_w_scale_std * w_meas) ** 2])
         return self._update(z - h, H, R, self.r_wheel_scale, inflate_above=inflate_above,
                             R_base=self.R_override['wheel'])
 

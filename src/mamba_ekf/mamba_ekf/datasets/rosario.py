@@ -111,7 +111,7 @@ class ConversionConfig:
     slip_abs: float = 0.15              # [m/s]
     slip_rel: float = 0.3               # fraction of RTK speed
     slip_min_duration: float = 1.0      # [s]
-    cmd_source: str = 'none'            # 'none' | 'wheel' | 'gt'
+    cmd_source: str = 'none'            # 'none' | 'absent' | 'wheel' | 'gt'
     cmd_tau: float = 0.5                # [s] smoothing of the 'wheel' pseudo-command
     info: dict = field(default_factory=dict)   # filled by convert()
 
@@ -382,6 +382,10 @@ def pseudo_commands(source, wheel_t, wheel, gt_t=None, gt=None, tau=0.5):
     """Stand-in for the missing cmd_vel. Returns (cmd_t, cmd) or empty arrays.
 
     'none': no commands (the default; no model features can be built).
+    'absent': placeholder zeros at the wheel timestamps, and the recording is marked
+             ``has_commands=False``: features can be built, and only models that ignore
+             the command inputs (task 'consistency_nocmd') may run on it. The honest
+             choice for headline Rosario results.
     'wheel': causal low-pass of wheel odometry. Leaks the wheel sensor into the
              command inputs, so a wheel-odometry fault partly shows up in the
              "commands" too and consistency residuals shrink: a conservative,
@@ -391,6 +395,8 @@ def pseudo_commands(source, wheel_t, wheel, gt_t=None, gt=None, tau=0.5):
     """
     if source == 'none':
         return np.zeros(0), np.zeros((0, 2))
+    if source == 'absent':
+        return wheel_t.copy(), np.zeros((len(wheel_t), 2))
     if source == 'wheel':
         return wheel_t.copy(), np.column_stack(
             [smooth(wheel_t, wheel[:, k], tau, zero_phase=False) for k in range(2)])
@@ -437,7 +443,7 @@ def convert(streams: RosarioStreams, cfg: ConversionConfig | None = None) -> Rec
                      gps_t=gps_t, gps=gps, gps_cov=gps_cov, gps_status=gps_status,
                      cmd_t=cmd_t, cmd=cmd, gt_t=gt_t, gt=gt, label_t=label_t,
                      labels=labels, label_types=label_types, gps_datum=datum,
-                     name=s.name)
+                     has_commands=cfg.cmd_source not in ('none', 'absent'), name=s.name)
 
 
 # --------------------------------------------------------------- bag reading
@@ -548,7 +554,8 @@ def main(argv=None):
     ap.add_argument('--slip-abs', type=float, default=0.15)
     ap.add_argument('--slip-rel', type=float, default=0.3)
     ap.add_argument('--slip-min-duration', type=float, default=1.0)
-    ap.add_argument('--cmd-source', choices=('none', 'wheel', 'gt'), default='none',
+    ap.add_argument('--cmd-source', choices=('none', 'absent', 'wheel', 'gt'),
+                    default='absent',
                     help='stand-in for the missing cmd_vel (see pseudo_commands)')
     args = ap.parse_args(argv)
 
