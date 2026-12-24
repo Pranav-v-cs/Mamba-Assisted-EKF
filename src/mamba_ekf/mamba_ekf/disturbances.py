@@ -9,6 +9,11 @@ A scenario is a list of timed events (seconds since the first sensor message):
 
 Each event modifies or drops the matching sensor's readings while active. The
 event ``name`` (defaults to its type) is what gets published as a label.
+
+A parameter given as ``[low, high]`` is drawn uniformly once per event from the
+scenario seed (e.g. how far a tyre deflates). Long-memory faults (PERSISTENT types)
+may omit ``duration``: they then last until the end of the run, and so does their
+label, which always covers the whole affected interval.
 """
 
 from dataclasses import dataclass, field
@@ -35,7 +40,19 @@ EVENT_TYPES = {
     'imu_noise':     ('imu', {'gyro_std': 0.1, 'accel_std': 1.0}),
     'vibration':     ('imu', {'gyro_amplitude': 0.2, 'accel_amplitude': 2.0,
                               'frequency': 15.0}),
+    # Long-memory faults: slow or persistent changes that a short residual window
+    # absorbs. Tyre deflation: the rolling radius shrinks by radius_error (ramped
+    # linearly from 0 over `ramp` s, then held), so encoder odometry over-reads speed
+    # and turn rate by 1 / (1 + radius_error).
+    'tyre_deflation': ('wheel', {'radius_error': [-0.06, -0.03], 'ramp': 240.0}),
+    # Payload change: the wheels' response to the commands becomes weaker and slower
+    # (heavier load on torque-limited motors), modelled on the wheel channel as a gain
+    # and a first-order lag with time constant `tau` [s], blended in over `ramp` s.
+    # Offline injection cannot change the robot's motion, so against ground truth and
+    # the IMU this is a persistent wheel-odometry fault.
+    'payload_change': ('wheel', {'gain': [0.75, 0.9], 'tau': [0.3, 0.8], 'ramp': 3.0}),
 }
+PERSISTENT = {'tyre_deflation', 'payload_change'}   # `duration` optional (until the end)
 
 
 @dataclass
@@ -75,14 +92,28 @@ class DisturbanceInjector:
     def __init__(self, events: list[Event], seed: int = 0):
         self.events = sorted(events, key=lambda e: e.start)
         self.rng = np.random.default_rng(seed)
+        # [low, high] parameters: one draw per event, from its own stream, so the
+        # per-sample noise stream (self.rng) is the same as without them
+        for k, e in enumerate(self.events):
+            draw = np.random.default_rng([int(seed) & 0xFFFFFFFF, 7919, k])
+            for key, value in e.params.items():
+                if isinstance(value, (list, tuple)):
+                    if len(value) != 2:
+                        raise ValueError(f'{e.type}.{key}: give a value or [low, high]')
+                    e.params[key] = float(draw.uniform(*map(float, value)))
+        self._lag = {}               # payload_change filter state per event: (t, v, w)
 
     @classmethod
     def from_dict(cls, cfg: dict) -> 'DisturbanceInjector':
         events = []
         for raw in cfg.get('events') or []:
             raw = dict(raw)
-            events.append(Event(type=raw.pop('type'), start=float(raw.pop('start')),
-                                duration=float(raw.pop('duration')),
+            etype = raw.pop('type')
+            if 'duration' not in raw and etype not in PERSISTENT:
+                raise ValueError(f'{etype}: missing duration (only {sorted(PERSISTENT)} '
+                                 'may last until the end of the run)')
+            events.append(Event(type=etype, start=float(raw.pop('start')),
+                                duration=float(raw.pop('duration', float('inf'))),
                                 name=raw.pop('name', ''), params=raw))
         return cls(events, seed=cfg.get('seed', 0))
 
@@ -133,7 +164,31 @@ class DisturbanceInjector:
             elif e.type == 'wheel_noise':
                 v += self.rng.normal(0.0, p['v_std'])
                 w += self.rng.normal(0.0, p['w_std'])
+            elif e.type == 'tyre_deflation':
+                err = p['radius_error'] * self._ramp(e, t)
+                v, w = v / (1.0 + err), w / (1.0 + err)
+            elif e.type == 'payload_change':
+                v, w = self._payload(e, t, v, w)
         return v, w
+
+    @staticmethod
+    def _ramp(e: Event, t: float) -> float:
+        """0 -> 1 linearly over the event's ``ramp`` seconds, then 1."""
+        ramp = e.params.get('ramp', 0.0)
+        return 1.0 if ramp <= 0 else float(np.clip((t - e.start) / ramp, 0.0, 1.0))
+
+    def _payload(self, e: Event, t: float, v: float, w: float) -> tuple[float, float]:
+        p = e.params
+        state = self._lag.get(id(e))
+        if state is None or t < state[0]:
+            yv, yw = v, w                         # start from the current reading
+        else:
+            k = 1.0 - np.exp(-(t - state[0]) / max(p['tau'], 1e-6))
+            yv = state[1] + k * (p['gain'] * v - state[1])
+            yw = state[2] + k * (p['gain'] * w - state[2])
+        self._lag[id(e)] = (t, yv, yw)
+        a = self._ramp(e, t)
+        return (1.0 - a) * v + a * yv, (1.0 - a) * w + a * yw
 
     def gps(self, t: float, lat: float, lon: float) -> tuple[float, float] | None:
         east = north = 0.0
