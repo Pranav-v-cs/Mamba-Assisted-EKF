@@ -35,9 +35,13 @@ from mamba_ekf.localizer import LocalizerParams
 from mamba_ekf.recording import Recording
 
 STAGES = ('train', 'baseline', 'tune', 'eval', 'latency', 'analyze')
-WORKER_MEMORY_GB = 1.5      # conservative peak RSS of one evaluation worker
+# Measured 2026-12-24: a worker replaying cached predictions peaks at ~0.15 GB (it no
+# longer imports torch); 0.4 leaves room for long recordings. Replay throughput scales
+# linearly up to one worker per physical core and barely past it (Ryzen 7 4800H: 9.6
+# replays/s with 8 workers, 10.5 with 15), so the cap is the physical core count.
+WORKER_MEMORY_GB = 0.4
 RESERVED_MEMORY_GB = 4.0    # left for the desktop, browser and main process
-MAX_AUTO_JOBS = 6
+MAX_AUTO_JOBS = max(1, (os.cpu_count() or 2) // 2)
 
 
 def available_memory_gb() -> float | None:
@@ -182,7 +186,7 @@ def learned_parts(spec: dict) -> list[dict]:
 def build_adapter(spec: dict, model_paths: dict[str, str], cache=None):
     """``cache``: (predictions root, episode id) to reuse precomputed predictions."""
     from mamba_ekf.experiments import adapters as A
-    from mamba_ekf.monitor import MonitorParams
+    from mamba_ekf.monitor_meta import CachedMonitor, MonitorMeta, MonitorParams, meta_path
     t = spec['type']
     if t == 'fixed':
         return None
@@ -198,9 +202,18 @@ def build_adapter(spec: dict, model_paths: dict[str, str], cache=None):
     if t == 'oracle':
         return A.OracleAdapter(**{k: spec[k] for k in ('scale', 'sensors') if k in spec})
     if t == 'learned':
-        adapter = A.LearnedAdapter(model_paths[spec['model']],
-                                   MonitorParams(**spec.get('monitor', {})),
-                                   groups=spec.get('groups'), device='cpu')
+        ckpt = model_paths[spec['model']]
+        params = MonitorParams(**spec.get('monitor', {}))
+        monitor = None
+        if cache is not None and meta_path(ckpt).exists():
+            # torch-free monitor; only valid while the prediction file exists
+            monitor = CachedMonitor(MonitorMeta.load(meta_path(ckpt)), params)
+            path = prediction_file(cache[0], ckpt, monitor.params.window,
+                                   monitor.params.mode, cache[1])
+            if not path.exists():
+                monitor = None
+        adapter = A.LearnedAdapter(ckpt, params, groups=spec.get('groups'), device='cpu',
+                                   monitor=monitor)
         if cache is not None:
             p = adapter.monitor.params
             adapter.cache_file = prediction_file(cache[0], model_paths[spec['model']],
@@ -237,8 +250,12 @@ def flatten_metrics(m) -> tuple[dict, list[dict]]:
 
 # ------------------------------------------------------------------------ eval
 def _init_worker():
-    import torch
-    torch.set_num_threads(1)
+    """One thread per worker. torch is not imported here: with cached predictions a
+    worker never needs it (saves ~0.5 GB per worker); if it is loaded later the
+    thread environment variables set by the parent still apply."""
+    import sys
+    if 'torch' in sys.modules:
+        sys.modules['torch'].set_num_threads(1)
 
 
 def precompute_predictions(work: dict, out: Path, device: str, search_dirs, log=print):
@@ -249,6 +266,7 @@ def precompute_predictions(work: dict, out: Path, device: str, search_dirs, log=
     """
     import torch
     from mamba_ekf.monitor import MambaMonitor, MonitorParams
+    from mamba_ekf.monitor_meta import meta_path
     if device == 'auto':
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
     root = out / 'predictions'
@@ -262,6 +280,8 @@ def precompute_predictions(work: dict, out: Path, device: str, search_dirs, log=
                 if key not in monitors:
                     monitors[key] = MambaMonitor(
                         ckpt, MonitorParams(window=key[1], mode=key[2]), device=device)
+                    if not meta_path(ckpt).exists():       # lets workers skip torch
+                        monitors[key].meta().save(meta_path(ckpt))
                 mon = monitors[key]
                 path = prediction_file(root, ckpt, mon.params.window, mon.params.mode, ep['id'])
                 if not path.exists():
@@ -404,6 +424,8 @@ def _execute(work: dict, total: int, exp: Experiment, out: Path, store: Path, n_
         # of a module run as __main__ (python -m ...runner) cannot be pickled.
         from mamba_ekf.experiments import runner as mod
         ctx = multiprocessing.get_context('spawn')
+        for var in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
+            os.environ.setdefault(var, '1')       # inherited by the spawned workers
         with ProcessPoolExecutor(n_jobs, mp_context=ctx, initializer=mod._init_worker) as pool:
             futures = [pool.submit(mod.run_episode, ep, jobs, *args)
                        for ep, jobs in work.values()]

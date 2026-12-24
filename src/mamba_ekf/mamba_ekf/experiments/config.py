@@ -19,8 +19,8 @@ import yaml
 from mamba_ekf.esekf import NoiseParams
 from mamba_ekf.evaluation.metrics import MetricParams
 from mamba_ekf.localizer import LocalizerParams
-from mamba_ekf.monitor import MonitorParams
-from mamba_ekf.training.train import TrainConfig
+from mamba_ekf.monitor_meta import MonitorParams
+from mamba_ekf.training.config import TrainConfig
 
 # The live filter's configuration (esekf_node parameters). Offline experiments read their
 # nominal noise and localizer settings from the same file, so live and offline agree.

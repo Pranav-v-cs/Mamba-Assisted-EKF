@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run scripts/collect.sh for many (split, seed) jobs in parallel, sized to free memory.
 
-    scripts/collect_parallel.py --slots 5 --log-dir logs_collect/motor \\
+    pixi run python scripts/collect_parallel.py --slots 5 --log-dir logs_collect/motor \\
         train_motor:0-31:--num-slip-zones=0 tune_motor:100-104:--num-slip-zones=0 \\
         eval_motor:200-219:--num-slip-zones=0 eval_slip_motor:300-319
 
@@ -48,12 +48,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('jobs', nargs='+')
-    ap.add_argument('--slots', type=int, default=4)
+    # Measured 2026-12-24 (Rosario base): one simulator job is ~0.45 GB PSS (Gazebo
+    # 140 MB, four Python nodes ~50 MB each, bridge, recorder) and ~1.3 CPU threads.
+    ap.add_argument('--slots', type=int, default=max(1, (os.cpu_count() or 4) // 2))
     ap.add_argument('--duration', type=float, default=300.0)
-    ap.add_argument('--job-mb', type=int, default=1500, help='memory estimate per job')
+    ap.add_argument('--job-mb', type=int, default=700, help='memory estimate per job')
     ap.add_argument('--reserve-mb', type=int, default=3000,
                     help='MemAvailable to keep free after starting a job')
-    ap.add_argument('--stagger', type=float, default=60.0, help='seconds between starts')
+    ap.add_argument('--stagger', type=float, default=20.0, help='seconds between starts')
     ap.add_argument('--log-dir', default='logs_collect/parallel')
     args = ap.parse_args()
 
@@ -91,8 +93,10 @@ def main():
             slot = free[0]
             env = {**os.environ, 'ROS_DOMAIN_ID': str(40 + slot),
                    'GZ_PARTITION': f'collect_slot{slot}'}
-            cmd = ['pixi', 'run', 'bash', 'scripts/collect.sh', split, str(seed), '1',
-                   str(args.duration)] + (['--', *gen] if gen else [])
+            # inside `pixi run` already: skip a second pixi process per job (~150 MB)
+            prefix = [] if os.environ.get('PIXI_ENVIRONMENT_NAME') else ['pixi', 'run']
+            cmd = prefix + ['bash', 'scripts/collect.sh', split, str(seed), '1',
+                            str(args.duration)] + (['--', *gen] if gen else [])
             out = open(log_dir / f'{split}_{seed}.log', 'w')
             proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=out,
                                     stderr=subprocess.STDOUT)

@@ -25,7 +25,7 @@ import numpy as np
 from mamba_ekf.disturbances import event_sensor
 from mamba_ekf.evaluation.replay import Adapter
 from mamba_ekf.features import GROUPS
-from mamba_ekf.monitor import MambaMonitor, MonitorParams
+from mamba_ekf.monitor_meta import MonitorParams
 
 SENSOR_SCALE = {'wheel': 'r_wheel_scale', 'gps': 'r_gps_scale', 'imu': 'q_scale'}
 
@@ -167,13 +167,18 @@ class LearnedAdapter(Adapter):
     """
     needs_features = True
 
-    def __init__(self, model_path: str, params: MonitorParams | None = None,
-                 groups: list[str] | None = None, device: str = 'cpu'):
+    def __init__(self, model_path: str | None, params: MonitorParams | None = None,
+                 groups: list[str] | None = None, device: str = 'cpu', monitor=None):
+        """``monitor``: a ready monitor instead of loading ``model_path`` (e.g. a
+        torch-free monitor_meta.CachedMonitor when predictions are cached)."""
         super().__init__()
         unknown = set(groups or []) - set(GROUPS)
         if unknown:
             raise ValueError(f'unknown adaptation groups {sorted(unknown)}')
-        self.monitor = MambaMonitor(model_path, params, device=device)
+        if monitor is None:
+            from mamba_ekf.monitor import MambaMonitor     # torch: only when needed
+            monitor = MambaMonitor(model_path, params, device=device)
+        self.monitor = monitor
         if groups is not None:          # the model's task decides which channels feed each
             self.monitor.groups = {g: idx for g, idx in self.monitor.groups.items()
                                    if g in groups}

@@ -174,3 +174,28 @@ def test_nocmd_task_and_command_guard(tmp_path):
     y[:, :2] = 1e3
     assert np.allclose(without.predict_sequence(x), without.predict_sequence(y),
                        equal_nan=True)
+
+
+def test_cached_monitor_matches_full_monitor(tmp_path):
+    """Evaluation workers replay cached predictions with a torch-free CachedMonitor:
+    it must behave exactly like the MambaMonitor it describes."""
+    from types import SimpleNamespace
+    from mamba_ekf.monitor_meta import CachedMonitor, MonitorMeta, meta_path
+    ckpt = consistency_checkpoint(tmp_path)
+    params = MonitorParams(threshold=1.5, gain=2.0, ewma_alpha=0.2)
+    full = MambaMonitor(ckpt, params, device='cpu')
+    full.meta().save(meta_path(ckpt))
+    light = CachedMonitor(MonitorMeta.load(meta_path(ckpt)), params)
+    assert light.params == full.params and light.rate_hz == full.rate_hz
+    assert light.targets == list(full.targets) and light.groups == full.groups
+    assert np.array_equal(light.target_idx_np, full.target_idx_np)
+    rng = np.random.default_rng(1)
+    a, b = full.make_detector(), light.make_detector()
+    for _ in range(50):
+        pred, obs = rng.normal(size=len(full.targets)), rng.normal(size=len(full.targets))
+        assert a.update(pred, obs) == b.update(pred, obs)
+    no_cmds = SimpleNamespace(name='teleop', has_commands=False)
+    with pytest.raises(ValueError, match='no logged commands'):
+        light.check_recording(no_cmds)
+    with pytest.raises(RuntimeError):
+        light.predict_sequence(np.zeros((5, len(FEATURES))))

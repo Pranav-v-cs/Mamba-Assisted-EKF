@@ -21,19 +21,10 @@ import torch
 
 from mamba_ekf.features import COMMAND_FEATURES, FEATURES, task_from_checkpoint
 from mamba_ekf.mismatch import MismatchDetector
+from mamba_ekf.monitor_meta import (MonitorMeta, MonitorParams,  # noqa: F401 (re-export)
+                                    check_commands, make_detector)
 from mamba_ekf.models import load_checkpoint
 from mamba_ekf.models.baselines import StreamingNotSupported
-
-
-@dataclass
-class MonitorParams:
-    window: int | None = None     # history length; None = the model's training window
-    mode: str = 'window'          # window: re-run the history window each tick
-                                  # stream: O(1) recurrent step per tick
-    ewma_alpha: float = 0.1
-    threshold: float = 2.0
-    gain: float = 1.0
-    max_scale: float = 100.0
 
 
 @dataclass
@@ -57,8 +48,9 @@ class MambaMonitor:
             raise ValueError(f'unknown monitor mode {self.params.mode!r}')
 
         self.model, ckpt = load_checkpoint(model_path, device=self.device)
+        self.ckpt_window = int(ckpt.get('window', 100))
         if self.params.window is None:
-            self.params = replace(self.params, window=int(ckpt.get('window', 100)))
+            self.params = replace(self.params, window=self.ckpt_window)
         self.mean = ckpt['feature_mean'].to(self.device)
         self.std = ckpt['feature_std'].to(self.device)
         self.rate_hz = ckpt.get('rate_hz')
@@ -95,16 +87,19 @@ class MambaMonitor:
 
     def check_recording(self, rec):
         """Refuse recordings without logged commands if the model reads them."""
-        if not getattr(rec, 'has_commands', True) and self.uses_commands:
-            raise ValueError(f'{getattr(rec, "name", "recording")} has no logged commands '
-                             f'but this model (task {self.task.name!r}) uses them; use a '
-                             "no-command model, e.g. task 'consistency_nocmd'")
+        check_commands(rec, self.uses_commands, self.task.name)
 
     def make_detector(self) -> MismatchDetector:
-        return MismatchDetector(
-            self.residual_std, self.groups, alpha=self.params.ewma_alpha,
-            threshold=self.params.threshold, gain=self.params.gain,
-            max_scale=self.params.max_scale)
+        return make_detector(self.residual_std, self.groups, self.params)
+
+    def meta(self) -> MonitorMeta:
+        """Torch-free description for replaying cached predictions (CachedMonitor)."""
+        return MonitorMeta(
+            window=int(self.ckpt_window), rate_hz=self.rate_hz, task=self.task.name,
+            targets=list(self.targets), target_idx=[int(i) for i in self.target_idx_np],
+            residual_std=[float(x) for x in self.residual_std],
+            groups={g: [int(i) for i in v] for g, v in self.task.groups.items()},
+            uses_commands=self.uses_commands)
 
     @property
     def backend(self) -> str:

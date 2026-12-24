@@ -121,21 +121,29 @@ def replay(rec: Recording, adapter=None, noise: NoiseParams | None = None,
 
     has_cov = len(rec.gps_cov) == len(rec.gps_t)
     has_status = len(rec.gps_status) == len(rec.gps_t)
-    est_t, states, stds, covs = [], [], [], []
+    # Plain Python scalars in the loop: indexing numpy arrays element by element costs
+    # more than the filter arithmetic. Per-IMU outputs go into preallocated arrays.
+    n_imu = len(rec.imu_t)
+    states = np.empty((n_imu, 4))
+    var = np.empty((n_imu, 3))
+    covs = np.empty(n_imu)
+    imu_rows = np.asarray(rec.imu, float).tolist()
+    wheel_rows = np.asarray(rec.wheel, float).tolist() if len(rec.wheel_t) else []
+    ekf = loc.ekf
     scales, mismatch, latency = [], [], []
     start = time.perf_counter()
-    for k in order:
-        kind, i, t = kinds[k], index[k], times[k]
+    for kind, i, t in zip(kinds[order].tolist(), index[order].tolist(),
+                          times[order].tolist()):
         if kind == IMU:
-            loc.on_imu(t, *rec.imu[i])
-            x, P = loc.ekf.x, loc.ekf.P
-            est_t.append(t)
-            states.append(x[[PX, PY, YAW, V]].copy())
-            stds.append(np.sqrt(np.diag(P)[[PX, PY, YAW]]))
-            covs.append(P[PX, PY])
+            gz, ax = imu_rows[i]
+            loc.on_imu(t, gz, ax)
+            x, P = ekf.x, ekf.P
+            states[i] = x[:4]                   # PX, PY, YAW, V
+            var[i] = (P[PX, PX], P[PY, PY], P[YAW, YAW])
+            covs[i] = P[PX, PY]
             continue
         if kind == WHEEL:
-            adapter.on_update('wheel', t, loc.on_wheel(*rec.wheel[i]))
+            adapter.on_update('wheel', t, loc.on_wheel(*wheel_rows[i]))
         elif kind == GPS:
             cov = rec.gps_cov[i] if has_cov else None
             if cov is not None and np.isnan(cov).any():
@@ -153,8 +161,7 @@ def replay(rec: Recording, adapter=None, noise: NoiseParams | None = None,
     wall = time.perf_counter() - start
 
     return ReplayResult(
-        t=np.asarray(est_t), state=np.asarray(states), std=np.asarray(stds),
-        cov_xy=np.asarray(covs),
+        t=np.asarray(rec.imu_t, float), state=states, std=np.sqrt(var), cov_xy=covs,
         tick_t=tick_t, scales=np.asarray(scales).reshape(-1, 3),
         mismatch=np.asarray(mismatch), latency=np.asarray(latency), wall_time=wall,
         gps_rejected=loc.gps_rejected,

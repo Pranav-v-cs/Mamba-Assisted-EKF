@@ -3,7 +3,7 @@
     scripts/py.sh pi_bundle results/paper_motor -o pi_bench.tar.gz
 
 The archive unpacks to ``pi_bench/`` with tools/pi_bench/pi_bench.py, its README, the
-model code it imports (mamba_ekf/{features,mismatch,monitor}.py and models/; numpy +
+model code it imports (mamba_ekf/{features,mismatch,monitor,monitor_meta}.py and models/; numpy +
 torch only), one checkpoint per architecture (training seed 0, current config hash;
 the model the comparison study uses for that architecture) and a manifest.json.
 """
@@ -19,7 +19,8 @@ from mamba_ekf.experiments.config import load_experiment, method_models
 
 PACKAGE = Path(__file__).resolve().parents[1]                  # .../mamba_ekf (package)
 TOOLS = Path(__file__).resolve().parents[4] / 'tools' / 'pi_bench'
-SOURCES = ['__init__.py', 'features.py', 'mismatch.py', 'monitor.py', 'models/*.py']
+SOURCES = ['__init__.py', 'features.py', 'mismatch.py', 'monitor.py', 'monitor_meta.py',
+           'models/*.py']
 
 
 def models_per_arch(exp) -> dict[str, str]:

@@ -25,6 +25,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from mamba_ekf.features import FEATURES, TASKS, Task
+from mamba_ekf.training.config import TrainConfig  # noqa: F401  (re-exported)
 from mamba_ekf.models import (ARCHS, build_model, count_parameters, load_checkpoint,
                               save_checkpoint)
 from mamba_ekf.recording import Recording
@@ -51,11 +52,47 @@ class WindowDataset(Dataset):
     def __len__(self):
         return len(self.index)
 
+    def on_device(self, device) -> 'DeviceWindows':
+        return DeviceWindows(self, device)
+
     def __getitem__(self, k):
         i, s = self.index[k]
         chunk = self.sequences[i][s:s + self.window + self.horizon]
         return (torch.from_numpy(chunk[:self.window]),
                 torch.from_numpy(chunk[self.horizon:, self.target_idx]))
+
+
+class DeviceWindows:
+    """The windows of a WindowDataset, cut out on ``device`` batch by batch.
+
+    The normalised sequences are copied to the device once (concatenated); a batch is
+    one gather with precomputed start offsets, instead of a Python ``__getitem__`` per
+    window plus collation and a host-to-device copy per batch (the bottleneck for these
+    ~100k-parameter models: the GPU sat at 30-40% use). Same windows as the dataset.
+    """
+
+    def __init__(self, ds: WindowDataset, device):
+        offsets = np.cumsum([0] + [len(q) for q in ds.sequences[:-1]])
+        self.data = torch.from_numpy(np.concatenate(ds.sequences)).to(device)
+        self.starts = torch.tensor([offsets[i] + s for i, s in ds.index], device=device)
+        self.steps = torch.arange(ds.window + ds.horizon, device=device)
+        self.window, self.horizon = ds.window, ds.horizon
+        self.target_idx = torch.tensor(ds.target_idx, device=device)
+
+    def __len__(self):
+        return len(self.starts)
+
+    def batch(self, idx):
+        chunk = self.data[self.starts[idx, None] + self.steps]          # (B, L + h, F)
+        return chunk[:, :self.window], chunk[:, self.horizon:][..., self.target_idx]
+
+    def batches(self, batch_size, generator=None, shuffle=True, drop_last=True):
+        n = len(self)
+        order = (torch.randperm(n, generator=generator).to(self.starts.device) if shuffle
+                 else torch.arange(n, device=self.starts.device))
+        stop = n - n % batch_size if drop_last else n
+        for b in range(0, stop, batch_size):
+            yield self.batch(order[b:b + batch_size])
 
 
 def load_sequences(paths: list[str], margin: float):
@@ -222,25 +259,6 @@ def history_baseline(ckpt_path: str, data: list[str], device: str = 'auto',
                               'linear': linear_runs}}
 
 
-@dataclass
-class TrainConfig:
-    task: str = 'consistency'     # what the model predicts; see mamba_ekf.features.TASKS
-    arch: str = 'mamba'
-    model: dict = field(default_factory=dict)     # architecture kwargs (d_model, ...)
-    window: int = 100
-    stride: int = 10
-    val_fraction: float = 0.15
-    label_margin: float = 2.0
-    epochs: int = 30
-    batch_size: int = 64
-    lr: float = 1e-3
-    weight_decay: float = 0.01
-    seed: int = 0
-    drop_features: list[str] = field(default_factory=list)   # input ablation
-    train_runs: int = 0           # use only this many recordings (0 = all); nested subsets
-    device: str = 'auto'
-
-
 def select_runs(data: list[str], n: int) -> list[str]:
     """The first ``n`` recordings of a fixed shuffle, so smaller sets are subsets of larger
     ones (1 in 2 in 4 ...) and a training-data-size sweep varies only the amount of data."""
@@ -297,8 +315,8 @@ def train_model(data: list[str], cfg: TrainConfig, out: str, log=print) -> dict:
     if len(train_ds) == 0 or len(val_ds) == 0:
         raise ValueError('not enough data for the chosen window / validation split')
     gen = torch.Generator().manual_seed(cfg.seed)
-    train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, drop_last=True,
-                          generator=gen)
+    train_dw = train_ds.on_device(device)
+    n_batches = len(train_dw) // cfg.batch_size
     val_dl = DataLoader(val_ds, batch_size=cfg.batch_size)
 
     backend = 'auto' if device.type == 'cuda' else 'ref'
@@ -321,19 +339,20 @@ def train_model(data: list[str], cfg: TrainConfig, out: str, log=print) -> dict:
     start = time.perf_counter()
     for epoch in range(cfg.epochs):
         model.train()
-        total = 0.0
-        for x, y in train_dl:
-            loss = torch.nn.functional.mse_loss(model(x.to(device) * in_mask), y.to(device))
+        total = torch.zeros((), device=device)    # summed on the device: no sync per step
+        for x, y in train_dw.batches(cfg.batch_size, gen):
+            loss = torch.nn.functional.mse_loss(model(x * in_mask), y)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            total += loss.item()
+            total += loss.detach()
         sched.step()
+        train_loss = float(total) / n_batches
         val_rmse = evaluate(model, val_dl, device, in_mask)
         score = float(np.mean(val_rmse ** 2))
-        history.append({'epoch': epoch + 1, 'train': total / len(train_dl), 'val': score})
-        log(f'epoch {epoch + 1:3d}  train {total / len(train_dl):.4f}  val {score:.4f}')
+        history.append({'epoch': epoch + 1, 'train': train_loss, 'val': score})
+        log(f'epoch {epoch + 1:3d}  train {train_loss:.4f}  val {score:.4f}')
         if score < best:
             best = score
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
