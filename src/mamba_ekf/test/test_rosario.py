@@ -228,6 +228,45 @@ def test_cmd_absent_marks_recording_and_builds_features(tmp_path):
     assert convert(streams, ConversionConfig(cmd_source='wheel')).has_commands
 
 
+def test_duplicate_timestamps_are_dropped():
+    streams, _ = make_streams(duration=40.0)
+    k = 50
+    streams.wheel_t = np.insert(streams.wheel_t, k, streams.wheel_t[k])
+    streams.wheel = np.insert(streams.wheel, k, streams.wheel[k] + 0.01, axis=0)
+    streams.imu_t = np.insert(streams.imu_t, 7, streams.imu_t[7])
+    streams.gyro = np.insert(streams.gyro, 7, streams.gyro[7], axis=0)
+    streams.accel = np.insert(streams.accel, 7, streams.accel[7], axis=0)
+    cfg = ConversionConfig(cmd_source='absent')
+    rec = convert(streams, cfg)
+    assert np.isfinite(rec.imu).all() and np.isfinite(rec.gt).all()
+    assert np.all(np.diff(rec.wheel_t) > 0) and np.all(np.diff(rec.imu_t) > 0)
+    assert cfg.info['duplicates_dropped'] == {'imu': 1, 'wheel': 1, 'fix': 0}
+
+
+def test_wrong_direction_flag_is_corrected():
+    """The v1 odometry's direction flag can claim reversing while driving forward."""
+    streams, _ = make_streams(duration=120.0)
+    true_wheel = streams.wheel.copy()
+    bad = (streams.wheel_t > 60.0) & (streams.wheel_t < 110.0)
+    streams.wheel[bad] *= -1.0                       # flag says reverse: v and w flip
+    cfg = ConversionConfig(cmd_source='absent')
+    rec = convert(streams, cfg)
+    moving = np.abs(true_wheel[:, 0]) > 0.05
+    assert np.mean(np.sign(rec.wheel[moving, 0]) == np.sign(true_wheel[moving, 0])) > 0.97
+    assert 0.3 < cfg.info['direction_flipped_fraction'] < 0.5
+    kept = convert(streams, ConversionConfig(cmd_source='absent', fix_direction=False))
+    assert np.array_equal(kept.wheel, streams.wheel[np.argsort(streams.wheel_t, kind='stable')])
+
+
+def test_circular_mean_has_no_wrap_steps():
+    from mamba_ekf.datasets.rosario import running_circular_mean
+    rng = np.random.default_rng(0)
+    t = np.arange(0, 100, 0.2)
+    ang = np.angle(np.exp(1j * (np.pi + rng.normal(0, 0.4, len(t)))))   # around +-pi
+    m = running_circular_mean(t, ang, 10.0)
+    assert np.all(np.abs(np.angle(np.exp(1j * (m - np.pi)))) < 0.2)
+
+
 # ------------------------------------------------------------------ bag reader
 def test_read_bag_without_rosbags_explains(monkeypatch):
     real_import = builtins.__import__

@@ -93,6 +93,27 @@ class RosarioStreams:
     name: str = ''
 
 
+def deduplicate(streams: RosarioStreams) -> tuple[RosarioStreams, dict]:
+    """Sort each stream by time and keep the last of samples sharing a timestamp. The
+    real v1 /odom has repeated stamps, and a zero time step turns derivatives (and then
+    the gravity low-pass) into NaN."""
+    from dataclasses import replace
+
+    def last_unique(t, *cols):
+        t = np.asarray(t, float)
+        order = np.argsort(t, kind='stable')
+        t = t[order]
+        keep = np.append(np.diff(t) > 0, True) if len(t) else np.zeros(0, bool)
+        return (t[keep], *[np.asarray(c)[order][keep] for c in cols]), int((~keep).sum())
+
+    (imu_t, gyro, accel), n_imu = last_unique(streams.imu_t, streams.gyro, streams.accel)
+    (wheel_t, wheel), n_wheel = last_unique(streams.wheel_t, streams.wheel)
+    (fix_t, fix, status), n_fix = last_unique(streams.fix_t, streams.fix, streams.fix_status)
+    return (replace(streams, imu_t=imu_t, gyro=gyro, accel=accel, wheel_t=wheel_t,
+                    wheel=wheel, fix_t=fix_t, fix=fix, fix_status=status),
+            {'duplicates_dropped': {'imu': n_imu, 'wheel': n_wheel, 'fix': n_fix}})
+
+
 @dataclass
 class ConversionConfig:
     imu_rotation: tuple | None = None   # (x, y, z, w) base_link -> imu; overrides tf
@@ -102,6 +123,13 @@ class ConversionConfig:
     min_fix_status: int = STATUS_GBAS_FIX
     max_rtk_speed: float = 3.0          # [m/s] faster jumps between fixes are rejected
     heading_min_speed: float = 0.3      # [m/s] RTK track heading used above this
+    heading_window: float = 10.0        # [s] running median of the gyro-to-track offset
+    # The v1 odometry's direction comes from a motor-direction flag that is wrong for
+    # long stretches (it reports reversing for 40-65% of some sequences while the RTK
+    # track and gyro show forward driving). True: take the sign of travel from the RTK
+    # track vs the gyro heading and apply it to wheel v and w (magnitudes untouched).
+    fix_direction: bool = True
+    direction_window: float = 30.0      # [s] window of the drift-tolerant offset estimate
     gps_rate: float = 1.0               # [Hz] degraded GPS
     gps_std: float = 1.5                # [m] white noise per axis
     gps_bias_std: float = 1.0           # [m] Gauss-Markov bias per axis
@@ -260,13 +288,77 @@ def integrate(t, rate):
     return np.concatenate([[0.0], np.cumsum(0.5 * (rate[1:] + rate[:-1]) * np.diff(t))])
 
 
+def running_median(t, x, window):
+    """Median of ``x`` over samples within +-window/2 of each time (centred)."""
+    t, x = np.asarray(t, float), np.asarray(x, float)
+    if window <= 0 or len(x) < 2:
+        return x.copy()
+    lo = np.searchsorted(t, t - window / 2, side='left')
+    hi = np.searchsorted(t, t + window / 2, side='right')
+    return np.array([np.median(x[a:b]) for a, b in zip(lo, hi)])
+
+
+def travel_direction(fix_t, fix, fix_status, datum, imu_t, imu_wz, at_t,
+                     min_fix_status=STATUS_GBAS_FIX, window=30.0, min_speed=0.3,
+                     step=0.5):
+    """Sign of travel (+1 forward, -1 reverse) at ``at_t`` from the RTK track direction
+    vs the integrated gyro heading, without trusting the odometry's direction.
+
+    Moving forward the track direction minus the gyro heading is a slowly drifting
+    offset c; reversing it is c + pi. A running mean of the doubled angle over
+    ``window`` seconds gives c up to pi, tolerant of gyro drift; of the two hypotheses
+    the one under which the robot drives forward most of the time is taken. Where the
+    robot is not moving the last decided sign is held.
+    """
+    ok = np.asarray(fix_status) >= min_fix_status
+    t = np.asarray(fix_t, float)[ok]
+    xy = to_enu(np.asarray(fix)[ok, 0], np.asarray(fix)[ok, 1], datum)
+    grid = np.arange(t[0] + 1.0, t[-1] - 1.0, step)
+    if len(grid) < 3:
+        return np.ones(len(at_t))
+    d = np.column_stack([np.interp(grid + 1.0, t, xy[:, k]) - np.interp(grid - 1.0, t, xy[:, k])
+                         for k in range(2)])
+    moving = np.hypot(d[:, 0], d[:, 1]) > 2.0 * min_speed
+    off = np.arctan2(d[:, 1], d[:, 0]) - np.interp(grid, imu_t, integrate(imu_t, imu_wz))
+    z = np.where(moving, np.exp(2j * off), 0.0)
+    k = max(1, int(round(window / step)))
+    c = np.angle(np.convolve(z, np.ones(k), 'same')) / 2.0
+    fwd = np.cos(off - c) > 0
+    if moving.any() and fwd[moving].mean() < 0.5:
+        fwd = ~fwd
+    sign = np.where(fwd, 1.0, -1.0)
+    idx = np.flatnonzero(moving)
+    if not len(idx):
+        return np.ones(len(at_t))
+    held = sign[idx][np.clip(np.searchsorted(grid[idx], grid, side='right') - 1, 0, None)]
+    j = np.clip(np.searchsorted(grid, at_t), 0, len(grid) - 1)
+    return held[j]
+
+
+def running_circular_mean(t, ang, window):
+    """Mean direction of angles ``ang`` over samples within +-window/2 of each time."""
+    t, ang = np.asarray(t, float), np.asarray(ang, float)
+    if window <= 0 or len(ang) < 2:
+        return ang.copy()
+    c = np.concatenate([[0], np.cumsum(np.cos(ang))])
+    s = np.concatenate([[0], np.cumsum(np.sin(ang))])
+    lo = np.searchsorted(t, t - window / 2, side='left')
+    hi = np.searchsorted(t, t + window / 2, side='right')
+    return np.arctan2(s[hi] - s[lo], c[hi] - c[lo])
+
+
 def rtk_ground_truth(fix_t, fix, fix_status, imu_t, imu_wz, wheel_t=None, wheel_v=None,
                      lever_arm=(0.0, 0.0), min_fix_status=STATUS_GBAS_FIX,
-                     max_speed=3.0, heading_min_speed=0.3):
+                     max_speed=3.0, heading_min_speed=0.3, heading_window=10.0):
     """Base_link ground truth (gt_t, gt [x, y, yaw], datum, info) from RTK fixes.
 
     x, y: local ENU [m] about ``datum`` = the first accepted fix (lat, lon). Fixes below
     ``min_fix_status`` or implying more than ``max_speed`` are excluded.
+
+    Yaw = integrated gyro + an offset taken from the RTK track direction while moving.
+    The offset only has to follow the gyro's bias drift, so it is a circular running
+    mean over ``heading_window`` seconds: the 5 Hz track direction is far too noisy to use
+    sample by sample (a 1 s window left ~15 deg of reference noise on real data).
     """
     fix_t, fix = np.asarray(fix_t, float), np.asarray(fix, float)
     ok = np.asarray(fix_status) >= min_fix_status
@@ -298,11 +390,11 @@ def rtk_ground_truth(fix_t, fix, fix_status, imu_t, imu_wz, wheel_t=None, wheel_
     psi = np.interp(t, imu_t, integrate(imu_t, imu_wz))    # gyro heading, arbitrary start
     info['moving_fraction'] = float(moving.mean())
     if moving.sum() >= 1:
-        off = np.unwrap(wrap(track_yaw[moving] - psi[moving]))
-        if len(off) >= 5:                                   # running median of 5
-            pad = np.pad(off, 2, mode='edge')
-            off = np.median(np.lib.stride_tricks.sliding_window_view(pad, 5), axis=1)
-        yaw = wrap(psi + np.interp(t, t[moving], off))
+        # circular running mean: unwrapping noisy offsets can insert 2 pi steps that
+        # flip a median; averaging unit vectors cannot
+        off = running_circular_mean(t[moving], wrap(track_yaw[moving] - psi[moving]),
+                                    heading_window)
+        yaw = wrap(psi + np.interp(t, t[moving], np.unwrap(off)))
     else:
         yaw = wrap(psi)
         info['warning'] = 'robot never moved: yaw is gyro-relative'
@@ -412,10 +504,26 @@ def pseudo_commands(source, wheel_t, wheel, gt_t=None, gt=None, tau=0.5):
 def convert(streams: RosarioStreams, cfg: ConversionConfig | None = None) -> Recording:
     """Turn raw Rosario streams into a Recording (pure function of its inputs)."""
     cfg = cfg or ConversionConfig()
-    s = streams
+    s, dedup = deduplicate(streams)
     quat = cfg.imu_rotation if cfg.imu_rotation is not None else s.imu_quat
     R, how = imu_to_base_rotation(s.accel, quat, s.imu_t, s.wheel_t, s.wheel[:, 0])
     gyro_b, accel_b = s.gyro @ R.T, s.accel @ R.T
+    direction_info = {}
+    if cfg.fix_direction:
+        ok = np.asarray(s.fix_status) >= cfg.min_fix_status
+        datum0 = np.asarray(s.fix)[ok][0]
+        sign = travel_direction(s.fix_t, s.fix, s.fix_status, datum0, s.imu_t, gyro_b[:, 2],
+                                s.wheel_t, cfg.min_fix_status, cfg.direction_window)
+        moving = np.abs(s.wheel[:, 0]) > 0.05
+        flipped = moving & (np.sign(s.wheel[:, 0]) != sign)
+        wheel = s.wheel.copy()
+        wheel[flipped] *= -1.0                       # v and the Ackermann w = v tan(d)/L
+        direction_info = {'direction_flipped_fraction': float(flipped[moving].mean())
+                          if moving.any() else 0.0,
+                          'reversing_fraction': float((wheel[moving, 0] < 0).mean())
+                          if moving.any() else 0.0}
+        from dataclasses import replace
+        s = replace(s, wheel=wheel)
     imu = planar_imu_series(s.imu_t, gyro_b, accel_b, s.wheel_t, s.wheel[:, 0],
                             cfg.gravity, cfg.gravity_tau)
     lever = cfg.lever_arm if cfg.lever_arm is not None else (
@@ -423,8 +531,12 @@ def convert(streams: RosarioStreams, cfg: ConversionConfig | None = None) -> Rec
 
     gt_t, gt, datum, info = rtk_ground_truth(
         s.fix_t, s.fix, s.fix_status, s.imu_t, imu[:, 0], s.wheel_t, s.wheel[:, 0],
-        lever, cfg.min_fix_status, cfg.max_rtk_speed, cfg.heading_min_speed)
-    info.update(imu_rotation=how, lever_arm=[float(lever[0]), float(lever[1])])
+        lever, cfg.min_fix_status, cfg.max_rtk_speed, cfg.heading_min_speed,
+        cfg.heading_window)
+    info.update(imu_rotation=how, lever_arm=[float(lever[0]), float(lever[1])], **dedup,
+                **direction_info)
+    if not np.isfinite(imu).all():
+        raise ValueError(f'{s.name}: planar IMU has non-finite values')
     gps_t, gps, gps_cov, gps_status = degrade_gps(
         gt_t, gt[:, :2], datum, cfg.gps_rate, cfg.gps_std, cfg.gps_bias_std,
         cfg.gps_bias_tau, cfg.seed)
@@ -447,6 +559,19 @@ def convert(streams: RosarioStreams, cfg: ConversionConfig | None = None) -> Rec
 
 
 # --------------------------------------------------------------- bag reading
+def save_streams(streams: RosarioStreams, path) -> None:
+    """Raw non-image streams as a small .npz, so reconversion skips the bag."""
+    arrays = {k: v for k, v in vars(streams).items() if v is not None}
+    np.savez_compressed(path, **arrays)
+
+
+def load_streams(path) -> RosarioStreams:
+    data = np.load(path, allow_pickle=False)
+    kw = {k: data[k] for k in data.files}
+    kw['name'] = str(kw.get('name', ''))
+    return RosarioStreams(**kw)
+
+
 def _strip(frame: str) -> str:
     return frame.lstrip('/')
 
@@ -554,6 +679,13 @@ def main(argv=None):
     ap.add_argument('--slip-abs', type=float, default=0.15)
     ap.add_argument('--slip-rel', type=float, default=0.3)
     ap.add_argument('--slip-min-duration', type=float, default=1.0)
+    ap.add_argument('--save-streams', metavar='DIR',
+                    help='also save the raw non-image streams as DIR/<name>_streams.npz; '
+                         'pass that file instead of bags to reconvert without the bag')
+    ap.add_argument('--heading-window', type=float, default=10.0,
+                    help='[s] smoothing of the RTK-track heading correction')
+    ap.add_argument('--keep-direction-flag', action='store_true',
+                    help="trust the odometry's recorded direction (wrong in v1)")
     ap.add_argument('--cmd-source', choices=('none', 'absent', 'wheel', 'gt'),
                     default='absent',
                     help='stand-in for the missing cmd_vel (see pseudo_commands)')
@@ -561,7 +693,14 @@ def main(argv=None):
 
     topics = {k: v for k, v in (('imu', args.imu_topic), ('odom', args.odom_topic),
                                 ('fix', args.fix_topic)) if v}
-    streams = read_bag(args.bags, args.preset, topics)
+    if len(args.bags) == 1 and str(args.bags[0]).endswith('_streams.npz'):
+        streams = load_streams(args.bags[0])
+    else:
+        streams = read_bag(args.bags, args.preset, topics)
+        if args.save_streams:
+            Path(args.save_streams).mkdir(parents=True, exist_ok=True)
+            save_streams(streams, Path(args.save_streams) /
+                         f'{args.name or streams.name}_streams.npz')
     if args.name:
         streams.name = args.name
     cfg = ConversionConfig(
@@ -570,7 +709,8 @@ def main(argv=None):
         gps_bias_std=args.gps_bias_std, gps_bias_tau=args.gps_bias_tau, seed=args.seed,
         slip_labels=not args.no_slip_labels, slip_abs=args.slip_abs,
         slip_rel=args.slip_rel, slip_min_duration=args.slip_min_duration,
-        cmd_source=args.cmd_source)
+        cmd_source=args.cmd_source, heading_window=args.heading_window,
+        fix_direction=not args.keep_direction_flag)
     rec = convert(streams, cfg)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
