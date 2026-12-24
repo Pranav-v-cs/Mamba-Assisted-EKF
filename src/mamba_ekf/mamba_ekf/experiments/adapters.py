@@ -22,7 +22,7 @@ from collections import deque
 
 import numpy as np
 
-from mamba_ekf.disturbances import EVENT_TYPES
+from mamba_ekf.disturbances import event_sensor
 from mamba_ekf.evaluation.replay import Adapter
 from mamba_ekf.features import GROUPS
 from mamba_ekf.monitor import MambaMonitor, MonitorParams
@@ -213,9 +213,9 @@ class OracleAdapter(Adapter):
         self.intervals = []
         for name, start, end in rec.label_intervals():
             etype = types.get(name, name)        # untyped labels: name is usually the type
-            if etype not in EVENT_TYPES:
+            sensor = event_sensor(etype)
+            if sensor is None:
                 raise ValueError(f'{rec.name}: cannot tell which sensor {name!r} affects')
-            sensor = EVENT_TYPES[etype][0]
             if sensor in self.sensors:
                 self.intervals.append((SENSOR_SCALE[sensor], start, end))
         self.mismatch = 0.0

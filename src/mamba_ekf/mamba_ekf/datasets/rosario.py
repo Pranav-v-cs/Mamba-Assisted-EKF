@@ -59,9 +59,10 @@ import numpy as np
 
 from mamba_ekf.geo import EARTH_RADIUS
 from mamba_ekf.imu import GRAVITY
-from mamba_ekf.recording import Recording
+from mamba_ekf.recording import LABEL_SEP, Recording
 
 SLIP_TYPE = 'wheel_slip_natural'
+YAW_FAULT_TYPE = 'wheel_yaw_natural'
 STATUS_GBAS_FIX = 2     # NavSatStatus.STATUS_GBAS_FIX: RTK fixed or float in these bags
 
 PRESETS = {
@@ -123,7 +124,7 @@ class ConversionConfig:
     min_fix_status: int = STATUS_GBAS_FIX
     max_rtk_speed: float = 3.0          # [m/s] faster jumps between fixes are rejected
     heading_min_speed: float = 0.3      # [m/s] RTK track heading used above this
-    heading_window: float = 10.0        # [s] running median of the gyro-to-track offset
+    heading_window: float = 30.0        # [s] running mean of the gyro-to-track offset
     # The v1 odometry's direction comes from a motor-direction flag that is wrong for
     # long stretches (it reports reversing for 40-65% of some sequences while the RTK
     # track and gyro show forward driving). True: take the sign of travel from the RTK
@@ -139,6 +140,14 @@ class ConversionConfig:
     slip_abs: float = 0.15              # [m/s]
     slip_rel: float = 0.3               # fraction of RTK speed
     slip_min_duration: float = 1.0      # [s]
+    # Turn-rate faults: v1 odometry's yaw rate often has the wrong sign or size in
+    # turns (direction flag, steering encoder). Labelled where it disagrees with the
+    # RTK/gyro reference yaw rate by more than max(yaw_abs, yaw_rel |w_true|).
+    yaw_labels: bool = True
+    yaw_abs: float = 0.05               # [rad/s]
+    yaw_rel: float = 0.5                # fraction of the reference yaw rate
+    yaw_min_duration: float = 0.5       # [s]
+    yaw_smooth: float = 0.3             # [s] smoothing of both yaw rates before comparing
     cmd_source: str = 'none'            # 'none' | 'absent' | 'wheel' | 'gt'
     cmd_tau: float = 0.5                # [s] smoothing of the 'wheel' pseudo-command
     info: dict = field(default_factory=dict)   # filled by convert()
@@ -335,13 +344,14 @@ def travel_direction(fix_t, fix, fix_status, datum, imu_t, imu_wz, at_t,
     return held[j]
 
 
-def running_circular_mean(t, ang, window):
-    """Mean direction of angles ``ang`` over samples within +-window/2 of each time."""
+def running_circular_mean(t, ang, window, weights=None):
+    """(Weighted) mean direction of ``ang`` over samples within +-window/2 of each time."""
     t, ang = np.asarray(t, float), np.asarray(ang, float)
     if window <= 0 or len(ang) < 2:
         return ang.copy()
-    c = np.concatenate([[0], np.cumsum(np.cos(ang))])
-    s = np.concatenate([[0], np.cumsum(np.sin(ang))])
+    wt = np.ones(len(ang)) if weights is None else np.asarray(weights, float)
+    c = np.concatenate([[0], np.cumsum(wt * np.cos(ang))])
+    s = np.concatenate([[0], np.cumsum(wt * np.sin(ang))])
     lo = np.searchsorted(t, t - window / 2, side='left')
     hi = np.searchsorted(t, t + window / 2, side='right')
     return np.arctan2(s[hi] - s[lo], c[hi] - c[lo])
@@ -349,16 +359,20 @@ def running_circular_mean(t, ang, window):
 
 def rtk_ground_truth(fix_t, fix, fix_status, imu_t, imu_wz, wheel_t=None, wheel_v=None,
                      lever_arm=(0.0, 0.0), min_fix_status=STATUS_GBAS_FIX,
-                     max_speed=3.0, heading_min_speed=0.3, heading_window=10.0):
+                     max_speed=3.0, heading_min_speed=0.3, heading_window=30.0):
     """Base_link ground truth (gt_t, gt [x, y, yaw], datum, info) from RTK fixes.
 
     x, y: local ENU [m] about ``datum`` = the first accepted fix (lat, lon). Fixes below
     ``min_fix_status`` or implying more than ``max_speed`` are excluded.
 
     Yaw = integrated gyro + an offset taken from the RTK track direction while moving.
-    The offset only has to follow the gyro's bias drift, so it is a circular running
-    mean over ``heading_window`` seconds: the 5 Hz track direction is far too noisy to use
-    sample by sample (a 1 s window left ~15 deg of reference noise on real data).
+    The offset only has to follow the gyro's bias drift, so it is a speed-weighted
+    running mean over ``heading_window`` seconds (the 5 Hz track direction is far too
+    noisy sample by sample). The mean is taken of the doubled angle, which is the same
+    driving forward or reversing, so the wheel odometry's direction is not needed (it is
+    unreliable in Rosario v1); of the two resulting branches the one under which the
+    robot drives forward most of the time is kept. ``wheel_t``/``wheel_v`` are unused and
+    kept for compatibility.
     """
     fix_t, fix = np.asarray(fix_t, float), np.asarray(fix, float)
     ok = np.asarray(fix_status) >= min_fix_status
@@ -374,27 +388,29 @@ def rtk_ground_truth(fix_t, fix, fix_status, imu_t, imu_wz, wheel_t=None, wheel_
 
     lx, ly = float(lever_arm[0]), float(lever_arm[1])
     w = np.interp(t, imu_t, imu_wz)
-    sgn = np.ones(len(t))
-    if wheel_t is not None and len(wheel_t):
-        sgn = np.where(np.interp(t, wheel_t, wheel_v) < -0.05, -1.0, 1.0)
     vel = _central_velocity(t, ant)
-    speed = np.hypot(vel[:, 0], vel[:, 1])
-    moving = np.isfinite(speed) & (speed > heading_min_speed)
-    # antenna velocity in the body frame is (v_fwd - w ly, w lx); its direction offsets
-    # the track from the heading by beta (and by pi when reversing)
-    lat = w * lx
-    fwd = sgn * np.sqrt(np.maximum(np.nan_to_num(speed) ** 2 - lat ** 2, 0.0))
-    beta = np.arctan2(lat, fwd)
-    track_yaw = np.arctan2(vel[:, 1], vel[:, 0]) - beta
-
+    speed = np.nan_to_num(np.hypot(vel[:, 0], vel[:, 1]))
+    moving = speed > heading_min_speed
     psi = np.interp(t, imu_t, integrate(imu_t, imu_wz))    # gyro heading, arbitrary start
     info['moving_fraction'] = float(moving.mean())
     if moving.sum() >= 1:
-        # circular running mean: unwrapping noisy offsets can insert 2 pi steps that
-        # flip a median; averaging unit vectors cannot
-        off = running_circular_mean(t[moving], wrap(track_yaw[moving] - psi[moving]),
-                                    heading_window)
-        yaw = wrap(psi + np.interp(t, t[moving], np.unwrap(off)))
+        tm, wgt = t[moving], speed[moving]
+        sgn = np.ones(moving.sum())
+        for _ in range(2):       # pass 1 assumes forward; pass 2 uses its direction
+            # antenna velocity in the body frame is (v_fwd - w ly, w lx): the track
+            # leads the heading by beta, plus pi when reversing
+            lat = w[moving] * lx
+            fwd = sgn * np.sqrt(np.maximum(wgt ** 2 - lat ** 2, 0.0))
+            track = np.arctan2(vel[moving, 1], vel[moving, 0]) - np.arctan2(lat, np.abs(fwd))
+            off = track - psi[moving]
+            off2 = running_circular_mean(tm, 2.0 * off, heading_window, weights=wgt)
+            c = np.unwrap(off2) / 2.0                     # offset up to pi, continuous
+            fwd_mask = np.cos(off - c) > 0
+            if np.average(fwd_mask, weights=wgt) < 0.5:
+                c, fwd_mask = c + np.pi, ~fwd_mask
+            sgn = np.where(fwd_mask, 1.0, -1.0)
+        info['reversing_fraction_rtk'] = float(np.average(~fwd_mask, weights=wgt))
+        yaw = wrap(psi + np.interp(t, tm, c))
     else:
         yaw = wrap(psi)
         info['warning'] = 'robot never moved: yaw is gyro-relative'
@@ -467,6 +483,50 @@ def natural_slip_labels(wheel_t, wheel_v, v_true, abs_thr=0.15, rel_thr=0.3,
             names[start:stop] = f'{name}_{k}'
     types = np.where(names != '', SLIP_TYPE, '')
     return wheel_t.copy(), names.astype(str), types.astype(str)
+
+
+def natural_yaw_labels(wheel_t, wheel_w, gt_t, gt_yaw, abs_thr=0.05, rel_thr=0.5,
+                       min_duration=0.5, tau=0.3, name='natural_yaw'):
+    """Labels where the odometry turn rate disagrees with the reference turn rate
+    (gradient of the ground-truth heading) by more than max(abs_thr, rel_thr |w_true|)
+    for at least ``min_duration``. Both rates are smoothed over ``tau`` first so encoder
+    steps and timing jitter do not label."""
+    wheel_t = np.asarray(wheel_t, float)
+    good = np.isfinite(gt_yaw)
+    if good.sum() < 3:
+        return (wheel_t.copy(), np.full(len(wheel_t), '', dtype=str),
+                np.full(len(wheel_t), '', dtype=str))
+    tg = np.asarray(gt_t, float)[good]
+    w_ref = smooth(tg, np.gradient(np.unwrap(np.asarray(gt_yaw)[good]), tg), tau)
+    w_true = np.interp(wheel_t, tg, w_ref, left=np.nan, right=np.nan)
+    w_meas = smooth(wheel_t, np.asarray(wheel_w, float), tau)
+    return _label_runs(wheel_t, np.abs(w_meas - w_true), w_true, abs_thr, rel_thr,
+                       min_duration, name, YAW_FAULT_TYPE)
+
+
+def _label_runs(t, err, ref, abs_thr, rel_thr, min_duration, name, etype):
+    bad = np.nan_to_num(err, nan=0.0) > np.maximum(abs_thr,
+                                                   rel_thr * np.abs(np.nan_to_num(ref)))
+    names = np.full(len(t), '', dtype=object)
+    k = 0
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], bad.astype(int), [0]])))
+    for start, stop in zip(edges[::2], edges[1::2]):
+        if t[stop - 1] - t[start] >= min_duration:
+            k += 1
+            names[start:stop] = f'{name}_{k}'
+    types = np.where(names != '', etype, '')
+    return t.copy(), names.astype(str), types.astype(str)
+
+
+def combine_labels(t, *streams):
+    """Join label streams sampled on the same times ``t`` (LABEL_SEP-separated)."""
+    names, types = [], []
+    for i in range(len(t)):
+        n = [str(st[0][i]) for st in streams if str(st[0][i])]
+        k = [str(st[1][i]) for st in streams if str(st[0][i])]
+        names.append(LABEL_SEP.join(n))
+        types.append(LABEL_SEP.join(k))
+    return np.asarray(t).copy(), np.array(names, dtype=str), np.array(types, dtype=str)
 
 
 # ---------------------------------------------------------- pseudo commands
@@ -542,12 +602,21 @@ def convert(streams: RosarioStreams, cfg: ConversionConfig | None = None) -> Rec
         cfg.gps_bias_tau, cfg.seed)
 
     label_t, labels, label_types = np.zeros(0), np.zeros(0, str), np.zeros(0, str)
+    streams_ = []
     if cfg.slip_labels:
         v_true = forward_speed(gt_t, gt, s.wheel_t)
-        label_t, labels, label_types = natural_slip_labels(
-            s.wheel_t, s.wheel[:, 0], v_true, cfg.slip_abs, cfg.slip_rel,
-            cfg.slip_min_duration)
-        info['slip_events'] = len(set(labels) - {''})
+        _, n, k = natural_slip_labels(s.wheel_t, s.wheel[:, 0], v_true, cfg.slip_abs,
+                                      cfg.slip_rel, cfg.slip_min_duration)
+        streams_.append((n, k))
+        info['slip_events'] = len(set(n) - {''})
+    if cfg.yaw_labels:
+        _, n, k = natural_yaw_labels(s.wheel_t, s.wheel[:, 1], gt_t, gt[:, 2], cfg.yaw_abs,
+                                     cfg.yaw_rel, cfg.yaw_min_duration, cfg.yaw_smooth)
+        streams_.append((n, k))
+        info['yaw_fault_events'] = len(set(n) - {''})
+    if streams_:
+        label_t, labels, label_types = combine_labels(s.wheel_t, *streams_)
+        info['labelled_fraction'] = float(np.mean(labels != ''))
     cmd_t, cmd = pseudo_commands(cfg.cmd_source, s.wheel_t, s.wheel, gt_t, gt, cfg.cmd_tau)
     info['cmd_source'] = cfg.cmd_source
     cfg.info = info
@@ -682,8 +751,10 @@ def main(argv=None):
     ap.add_argument('--save-streams', metavar='DIR',
                     help='also save the raw non-image streams as DIR/<name>_streams.npz; '
                          'pass that file instead of bags to reconvert without the bag')
-    ap.add_argument('--heading-window', type=float, default=10.0,
+    ap.add_argument('--heading-window', type=float, default=30.0,
                     help='[s] smoothing of the RTK-track heading correction')
+    ap.add_argument('--no-yaw-labels', action='store_true',
+                    help='do not label odometry turn-rate faults')
     ap.add_argument('--keep-direction-flag', action='store_true',
                     help="trust the odometry's recorded direction (wrong in v1)")
     ap.add_argument('--cmd-source', choices=('none', 'absent', 'wheel', 'gt'),
@@ -710,7 +781,7 @@ def main(argv=None):
         slip_labels=not args.no_slip_labels, slip_abs=args.slip_abs,
         slip_rel=args.slip_rel, slip_min_duration=args.slip_min_duration,
         cmd_source=args.cmd_source, heading_window=args.heading_window,
-        fix_direction=not args.keep_direction_flag)
+        fix_direction=not args.keep_direction_flag, yaw_labels=not args.no_yaw_labels)
     rec = convert(streams, cfg)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

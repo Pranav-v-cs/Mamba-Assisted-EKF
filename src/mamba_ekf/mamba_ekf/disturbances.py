@@ -23,6 +23,20 @@ import yaml
 
 from mamba_ekf.geo import EARTH_RADIUS
 
+# Label-only types found in real data (never injected): sensor each one affects.
+NATURAL_EVENT_SENSORS = {
+    'wheel_slip_natural': 'wheel',     # odometry speed disagrees with RTK speed
+    'wheel_yaw_natural':  'wheel',     # odometry turn rate disagrees with RTK turn rate
+}
+
+
+def event_sensor(etype):
+    """Sensor an event type affects, for injected and label-only types alike."""
+    if etype in EVENT_TYPES:
+        return EVENT_TYPES[etype][0]
+    return NATURAL_EVENT_SENSORS.get(etype)
+
+
 # type -> (sensor, default parameters)
 EVENT_TYPES = {
     'wheel_slip':    ('wheel', {'v_factor': 1.5, 'w_factor': 1.0}),

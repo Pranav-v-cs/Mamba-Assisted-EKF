@@ -258,6 +258,28 @@ def test_wrong_direction_flag_is_corrected():
     assert np.array_equal(kept.wheel, streams.wheel[np.argsort(streams.wheel_t, kind='stable')])
 
 
+def test_reference_heading_ignores_wheel_direction():
+    """Ground-truth yaw must not depend on the (unreliable) odometry direction."""
+    streams, truth = make_streams(duration=120.0)
+    good = convert(streams, ConversionConfig(cmd_source='absent', fix_direction=False))
+    streams.wheel[(streams.wheel_t > 30) & (streams.wheel_t < 90)] *= -1.0
+    bad = convert(streams, ConversionConfig(cmd_source='absent', fix_direction=False))
+    d = np.angle(np.exp(1j * (good.gt[:, 2] - bad.gt[:, 2])))
+    assert np.max(np.abs(d)) < 1e-3          # (IMU gravity step uses |wheel v| slightly)
+
+
+def test_turn_rate_faults_are_labelled():
+    streams, _ = make_streams(duration=120.0)
+    hit = (streams.wheel_t > 40) & (streams.wheel_t < 46)
+    streams.wheel[hit, 1] = -streams.wheel[hit, 1] - 0.3       # wrong sign and size
+    cfg = ConversionConfig(cmd_source='absent', slip_labels=False)
+    rec = convert(streams, cfg)
+    types = rec.event_types()
+    yaw = [(a, b) for n, a, b in rec.label_intervals() if types[n] == 'wheel_yaw_natural']
+    assert any(a < 44 and b > 42 for a, b in yaw)
+    assert sum(b - a for a, b in yaw) < 15
+
+
 def test_circular_mean_has_no_wrap_steps():
     from mamba_ekf.datasets.rosario import running_circular_mean
     rng = np.random.default_rng(0)
