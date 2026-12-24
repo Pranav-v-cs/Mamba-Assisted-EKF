@@ -155,8 +155,8 @@ def stage_baseline(exp: Experiment, out: Path, studies, log=print):
                         for m in method_models(exp.methods[n])}):
         for seed in exp.train_seeds:
             ckpt = model_path(out, exp, name, seed)
-            if ckpt.name in table:
-                continue
+            if 'per_recording' in table.get(ckpt.name, {}):
+                continue                          # (older entries lack per-recording MSEs)
             if not ckpt.exists():
                 raise SystemExit(f'missing checkpoint (run the train stage): {ckpt}')
             r = history_baseline(str(ckpt), exp.train_data, device=exp.device, cache=fits)
@@ -286,13 +286,20 @@ def precompute_predictions(work: dict, out: Path, device: str, search_dirs, log=
         torch.cuda.empty_cache()
 
 
-def method_noise(spec: dict) -> NoiseParams:
-    """Nominal filter noise of a method: defaults, times noise_scale, then overrides."""
-    base = NoiseParams()
+def method_noise(spec: dict, base: dict | None = None) -> NoiseParams:
+    """Nominal filter noise of a method: the experiment's filter noise ``base`` (from
+    config/localization.yaml; None: NoiseParams defaults), times noise_scale, then the
+    method's overrides."""
+    base = NoiseParams(**base) if base else NoiseParams()
     scale = float(spec.get('noise_scale', 1.0))
     values = {f: getattr(base, f) * scale for f in NoiseParams.__dataclass_fields__}
     values.update(spec.get('noise') or {})
     return NoiseParams(**values)
+
+
+def method_localizer(spec: dict, base: dict | None = None) -> LocalizerParams:
+    """Localizer settings of a method: the experiment's (``base``) with its overrides."""
+    return LocalizerParams(**{**(base or {}), **spec.get('localizer', {})})
 
 
 def run_episode(ep: dict, jobs: list[dict], metric_params: dict, init_from_gt: bool,
@@ -311,8 +318,10 @@ def run_episode(ep: dict, jobs: list[dict], metric_params: dict, init_from_gt: b
             else:
                 cache = (prediction_root, ep['id']) if prediction_root else None
                 adapter = build_adapter(spec, job['model_paths'], cache)
-                params = LocalizerParams(**spec.get('localizer', {}))
-                res = replay(rec, adapter, noise=method_noise(spec), params=params,
+                filt = job.get('filter') or {}
+                params = method_localizer(spec, filt.get('localizer'))
+                res = replay(rec, adapter, noise=method_noise(spec, filt.get('noise')),
+                             params=params,
                              init_from_gt=init_from_gt)
             mp = MetricParams(**{**metric_params, **(spec.get('metrics') or {})})
             metrics = compute_metrics(rec, res, mp)
@@ -336,7 +345,9 @@ def _model_paths(exp, out, spec, seed) -> dict[str, str]:
     return paths
 
 
-def _add_jobs(work, store, eps, spec, mhash, seed, paths) -> int:
+def _add_jobs(work, store, eps, spec, mhash, seed, paths, filt=None) -> int:
+    """Queue (spec, seed) on every uncached episode; ``filt``: the experiment's nominal
+    filter settings ({'noise', 'localizer'})."""
     added = 0
     for ep in eps:
         key = f'{mhash}_s{"-" if seed is None else seed}_{_slug(ep["id"])}'
@@ -346,7 +357,8 @@ def _add_jobs(work, store, eps, spec, mhash, seed, paths) -> int:
                 'episode': ep['id'], 'recording': ep['recording'], 'scenario': ep['scenario'],
                 'injection_seed': ep['injection_seed']}
         work.setdefault(ep['id'], (ep, []))[1].append(
-            {'spec': spec, 'model_paths': paths, 'meta': meta})
+            {'spec': spec, 'model_paths': paths, 'meta': meta,
+             'filter': {k: filt[k] for k in ('noise', 'localizer')} if filt else None})
         added += 1
     return added
 
@@ -422,7 +434,7 @@ def stage_eval(exp: Experiment, out: Path, studies, n_jobs: int, log=print):
         method_eps = eps + sweep_episodes(exp, sorted(sweeps))
         for seed in (exp.train_seeds if method_models(spec) else [None]):
             total += _add_jobs(work, store, method_eps, spec, mhash, seed,
-                               _model_paths(exp, out, spec, seed))
+                               _model_paths(exp, out, spec, seed), exp.filter)
     _execute(work, total, exp, out, store, n_jobs, 'eval', log)
 
 
@@ -457,7 +469,7 @@ def stage_tune(exp: Experiment, out: Path, studies, n_jobs: int, log=print):
             candidates[name].append((params, spec, chash))
             if chash not in seen:
                 seen.add(chash)
-                total += _add_jobs(work, store, eps, spec, chash, seed, paths)
+                total += _add_jobs(work, store, eps, spec, chash, seed, paths, exp.filter)
     log(f'[tune] {len(names)} methods, '
         f'{sum(len(c) for c in candidates.values())} candidates, {len(eps)} tuning episodes')
     _execute(work, total, exp, out, store, n_jobs, 'tune', log)
@@ -471,16 +483,26 @@ def stage_tune(exp: Experiment, out: Path, studies, n_jobs: int, log=print):
             fa = [r['false_alarm_rate'] for r in runs if r.get('false_alarm_rate') is not None]
             table.append({'params': params, 'objective': float(np.mean(values)) if values else None,
                           'false_alarm': float(np.mean(fa)) if fa else None, 'n': len(values)})
-        feasible = [r for r in table if r['objective'] is not None
-                    and (cap is None or r['false_alarm'] is None or r['false_alarm'] <= cap)]
-        if not feasible:
-            raise SystemExit(f'[tune] {name}: no candidate satisfies the constraints')
-        best = min(feasible, key=lambda r: r['objective'])
+        scored = [r for r in table if r['objective'] is not None]
+        if not scored:
+            raise SystemExit(f'[tune] {name}: no candidate produced the objective {objective}')
+        feasible = [r for r in scored
+                    if cap is None or r['false_alarm'] is None or r['false_alarm'] <= cap]
+        constraint_met = bool(feasible)
+        if feasible:
+            best = min(feasible, key=lambda r: r['objective'])
+        else:
+            # nothing meets the false-alarm cap: take the quietest candidate (ties: the
+            # better objective) rather than stopping the run, and record that
+            best = min(scored, key=lambda r: (r['false_alarm'], r['objective']))
+            log(f'[tune] WARNING {name}: no candidate meets max_false_alarm={cap}; '
+                f'falling back to the lowest false-alarm rate '
+                f'({best["false_alarm"]:.3f}) with {best["params"]}')
         path = _tuning_file(exp, out, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({'method': name, 'objective': objective,
-                                    'max_false_alarm': cap, 'best': best['params'],
-                                    'candidates': table}, indent=2))
+                                    'max_false_alarm': cap, 'constraint_met': constraint_met,
+                                    'best': best['params'], 'candidates': table}, indent=2))
         log(f'[tune] {name}: {best["params"]} ({objective} {best["objective"]:.3f})')
     apply_tuning(exp, out)
 
@@ -496,12 +518,15 @@ def apply_tuning(exp: Experiment, out: Path, strict: bool = False):
             if strict:
                 raise SystemExit(f'no tuning result for {name}: run the tune stage first')
             continue
-        best = json.loads(path.read_text())['best']
+        result = json.loads(path.read_text())
+        best = result['best']
         tuned = with_params(spec, best)
         tuned['label'] = spec['label']
         tuned['tuned'] = best                     # recorded in the definition hash
         exp.methods[name] = tuned
         exp.tuned[name] = best
+        if not result.get('constraint_met', True):
+            exp.tuning_unmet.append(name)
 
 
 # --------------------------------------------------------------------- latency

@@ -22,12 +22,56 @@ from mamba_ekf.localizer import LocalizerParams
 from mamba_ekf.monitor import MonitorParams
 from mamba_ekf.training.train import TrainConfig
 
+# The live filter's configuration (esekf_node parameters). Offline experiments read their
+# nominal noise and localizer settings from the same file, so live and offline agree.
+FILTER_CONFIG = Path(__file__).resolve().parents[2] / 'config' / 'localization.yaml'
+
 METHOD_TYPES = {'fixed', 'nis', 'iae', 'sage_husa', 'learned', 'oracle', 'combined',
                 'estimator'}
 
 
 def stable_hash(obj, n=10) -> str:
     return hashlib.sha1(json.dumps(obj, sort_keys=True).encode()).hexdigest()[:n]
+
+
+def default_filter_config() -> Path:
+    """The package's config/localization.yaml (source tree, else the installed share)."""
+    if FILTER_CONFIG.is_file():
+        return FILTER_CONFIG
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        shared = Path(get_package_share_directory('mamba_ekf')) / 'config' / 'localization.yaml'
+        if shared.is_file():
+            return shared
+    except Exception:
+        pass
+    raise FileNotFoundError(f'filter configuration not found: {FILTER_CONFIG}')
+
+
+def load_filter_config(path=None) -> dict:
+    """Nominal filter settings from a ROS parameter file (``esekf_node.ros__parameters``):
+    {'noise': all NoiseParams fields, 'localizer': all LocalizerParams fields}. Fields the
+    file does not set keep their dataclass defaults, as in the node."""
+    path = Path(path) if path is not None else default_filter_config()
+    with open(path) as f:
+        raw = yaml.safe_load(f) or {}
+    params = (raw.get('esekf_node') or {}).get('ros__parameters')
+    if params is None:
+        raise ValueError(f'{path}: no esekf_node.ros__parameters section')
+
+    def pick(cls):
+        out = {}
+        for f in fields(cls):
+            value = params.get(f.name, f.default)
+            out[f.name] = type(f.default)(value)   # YAML ints for floats, etc.
+        return out
+
+    return {'noise': pick(NoiseParams), 'localizer': pick(LocalizerParams), 'path': str(path)}
+
+
+def _filter_defaults() -> dict:
+    return {'noise': {f.name: f.default for f in fields(NoiseParams)},
+            'localizer': {f.name: f.default for f in fields(LocalizerParams)}}
 
 
 def _check_keys(where: str, given: dict, allowed):
@@ -85,8 +129,20 @@ class Experiment:
     device: str = 'auto'
     raw: dict = field(default_factory=dict)
     tuned: dict[str, dict] = field(default_factory=dict)   # method -> {path: value}
+    # tuned methods for which no candidate met tuning.max_false_alarm (fallback used)
+    tuning_unmet: list[str] = field(default_factory=list)
     # severity sweeps: name -> {param, values, injection_seeds, specs: {value: scenario}}
     sweeps: dict[str, dict] = field(default_factory=dict)
+    # nominal filter settings shared by all methods ({'noise', 'localizer'}; see
+    # load_filter_config), from `filter_config` (default: config/localization.yaml)
+    filter: dict = field(default_factory=_filter_defaults)
+
+    @property
+    def filter_hash_part(self) -> dict:
+        """Filter settings for definition hashes: empty while they equal the dataclass
+        defaults, so results cached before the settings came from a file stay valid."""
+        f = {'noise': self.filter['noise'], 'localizer': self.filter['localizer']}
+        return {} if f == _filter_defaults() else {'filter': f}
 
     # ------------------------------------------------------------------ hashes
     def model_hash(self, name: str) -> str:
@@ -98,7 +154,8 @@ class Experiment:
         return stable_hash({k: v for k, v in spec.items()
                             if k not in ('label', 'sweep_value', 'tune')}
                            | {'models': {m: self.model_hash(m) for m in method_models(spec)},
-                              'init_from_gt': self.init_from_gt})
+                              'init_from_gt': self.init_from_gt}
+                           | (self.filter_hash_part if spec['type'] != 'estimator' else {}))
 
     def tune_hash(self, name: str) -> str:
         """Identifies a tuning result: base definition, grid, tuning data and settings."""
@@ -107,7 +164,7 @@ class Experiment:
                             'models': {m: self.model_hash(m) for m in method_models(spec)},
                             'data': self.tune_data, 'tuning': self.tuning.__dict__,
                             'metrics': self.metric_params.__dict__,
-                            'init_from_gt': self.init_from_gt})
+                            'init_from_gt': self.init_from_gt, **self.filter_hash_part})
 
     def study_methods(self, studies=None) -> list[str]:
         names = []
@@ -268,7 +325,7 @@ def load_experiment(path: str) -> Experiment:
     # top-level keys starting with 'x-' are free for YAML anchors (shared grids etc.)
     _check_keys('experiment', {k: v for k, v in raw.items() if not k.startswith('x-')},
                 {'name', 'data', 'evaluation', 'training', 'models', 'methods', 'studies',
-                 'device', 'tuning', 'analysis'})
+                 'device', 'tuning', 'analysis', 'filter_config'})
     data = raw.get('data', {})
     _check_keys('data', data, {'train', 'eval', 'eval_disturbed', 'tune'})
     ev = raw.get('evaluation', {})
@@ -325,7 +382,11 @@ def load_experiment(path: str) -> Experiment:
     if analysis.unit not in ('recording', 'episode'):
         raise ValueError("analysis.unit must be 'recording' or 'episode'")
 
+    filter_cfg = load_filter_config(root / raw['filter_config'] if raw.get('filter_config')
+                                    else None)
+
     return Experiment(
+        filter=filter_cfg,
         name=raw.get('name', path.stem), root=root,
         train_data=_expand_globs(root, data.get('train')),
         eval_data=_expand_globs(root, data.get('eval')),

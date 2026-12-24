@@ -1,0 +1,13 @@
+# Long-memory faults: a slow drift and a persistent change of the wheel response,
+# both lasting to the end of the run (no `duration`), so they are labelled from onset
+# to the end. Short residual windows and innovation statistics absorb them; a model
+# that remembers how the wheels answered the commands should not. [low, high] values
+# are drawn per injection seed.
+seed: 0
+events:
+  # tyre slowly losing pressure: radius -3..-6% over 3 minutes, then held
+  - {type: tyre_deflation, name: tyre_deflation, start: 30.0, ramp: 180.0,
+     radius_error: [-0.06, -0.03]}
+  # payload added (e.g. a filled tank): weaker, slower wheel response from 150 s on
+  - {type: payload_change, name: payload_change, start: 150.0, ramp: 3.0,
+     gain: [0.75, 0.9], tau: [0.3, 0.8]}

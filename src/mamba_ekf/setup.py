@@ -35,6 +35,8 @@ setup(
             'benchmark_model = mamba_ekf.evaluation.benchmark:main',
             'run_experiment = mamba_ekf.experiments.runner:main',
             'analyze_experiment = mamba_ekf.experiments.analysis:main',
+            'worked_example = mamba_ekf.experiments.worked_example:main',
+            'pi_bundle = mamba_ekf.experiments.pi_bundle:main',
         ],
     },
 )

@@ -146,3 +146,37 @@ class MLPDynamics(_Base):
         padded = F.pad(x, (0, 0, self.lookback - 1, 0))
         windows = padded.unfold(1, self.lookback, 1)            # (b, l, f, lookback)
         return self.mlp(windows.transpose(2, 3).flatten(2))
+
+
+class LinearDynamics(_Base):
+    """Causal FIR filter: each output is an affine function of the last ``lags`` input
+    samples (Conv1d with kernel ``lags`` + bias, zero history before the first sample).
+
+    The linear-with-history detector of the comparison study: it can fit gains, lags
+    and any linear dynamics shorter than ``lags`` samples, so a nonlinear model has to
+    beat it to justify itself. Streaming keeps the last ``lags`` inputs (exact).
+    ``d_model`` / ``n_layers`` are accepted and ignored so that generic callers that
+    pass size kwargs to every architecture keep working.
+    """
+    arch = 'linear'
+
+    def __init__(self, n_in, n_out, lags=20, d_model=None, n_layers=None):
+        super().__init__()
+        if lags < 1:
+            raise ValueError(f'lags must be >= 1, got {lags}')
+        self.config = dict(n_in=n_in, n_out=n_out, lags=lags)
+        self.lags = lags
+        self.conv = nn.Conv1d(n_in, n_out, lags)
+
+    def forward(self, x):
+        # (b, l, f) -> (b, f, l), left-pad with lags - 1 zeros: output t sees x[t-lags+1..t]
+        return self.conv(F.pad(x.transpose(1, 2), (self.lags - 1, 0))).transpose(1, 2)
+
+    def init_state(self, batch_size=1):
+        return [None]               # history buffer, created on the first step
+
+    def step(self, x, state):
+        if state[0] is None:
+            state[0] = x.new_zeros(x.shape[0], x.shape[1], self.lags)
+        state[0] = torch.cat([state[0][..., 1:], x.unsqueeze(-1)], dim=-1)
+        return self.conv(state[0])[..., 0]

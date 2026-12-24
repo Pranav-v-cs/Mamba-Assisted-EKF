@@ -2,13 +2,14 @@
 
 import torch
 
-from mamba_ekf.models.baselines import (GRUDynamics, LSTMDynamics, MLPDynamics,
-                                        TCNDynamics, TransformerDynamics)
+from mamba_ekf.models.baselines import (GRUDynamics, LinearDynamics, LSTMDynamics,
+                                        MLPDynamics, TCNDynamics, TransformerDynamics)
 from mamba_ekf.models.grouped import GroupedDynamics
 from mamba_ekf.models.mamba_dynamics import MambaDynamics, cuda_backend_available
 
 ARCHS = {cls.arch: cls for cls in (MambaDynamics, GRUDynamics, LSTMDynamics,
-                                   TransformerDynamics, TCNDynamics, MLPDynamics)}
+                                   TransformerDynamics, TCNDynamics, MLPDynamics,
+                                   LinearDynamics)}
 
 
 def build_model(arch: str, n_in: int, n_out: int, backend: str = 'auto', heads=None,

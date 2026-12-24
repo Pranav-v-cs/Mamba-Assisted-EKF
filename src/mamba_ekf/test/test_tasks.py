@@ -44,7 +44,7 @@ def test_consistency_heads_never_see_their_own_sensor():
         task_from_checkpoint({'task': 'telepathy'})
 
 
-@pytest.mark.parametrize('arch', ['mamba', 'gru'])
+@pytest.mark.parametrize('arch', ['mamba', 'gru', 'linear'])
 def test_grouped_heads_are_isolated_and_stream_matches_forward(arch):
     torch.manual_seed(0)
     model = build_model(arch, len(FEATURES), 3, backend='ref', heads=heads_of(CONSISTENCY),

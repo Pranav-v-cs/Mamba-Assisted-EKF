@@ -21,6 +21,8 @@ declare -A modules=(
   [analyze_experiment]=mamba_ekf.experiments.analysis
   [rosario_to_npz]=mamba_ekf.datasets.rosario
   [rosario_stats]=mamba_ekf.datasets.stats
+  [worked_example]=mamba_ekf.experiments.worked_example
+  [pi_bundle]=mamba_ekf.experiments.pi_bundle
 )
 
 cmd=${1:-}

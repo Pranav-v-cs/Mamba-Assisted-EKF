@@ -83,7 +83,9 @@ def inject(rec: Recording, scenario: dict, seed: int, scenario_name: str = 'cust
                 gps[i] = out
 
     end = max(s[-1] for s in (rec.imu_t, rec.wheel_t, rec.gps_t) if len(s))
-    label_t = np.arange(t0, end, 1.0 / label_rate_hz)
+    # the grid runs one step past the last message, so a disturbance that is still
+    # active at the end (e.g. a persistent fault) labels every sample it affected
+    label_t = np.arange(t0, end + 1.5 / label_rate_hz, 1.0 / label_rate_hz)
     labels = np.array([LABEL_SEP.join(injector.active_names(t - t0)) for t in label_t])
     label_types = np.array([LABEL_SEP.join(injector.active_types(t - t0)) for t in label_t])
 
