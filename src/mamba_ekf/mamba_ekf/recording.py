@@ -35,6 +35,9 @@ class Recording:
     label_t: np.ndarray = _empty(0)
     labels: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=str))  # '|'-joined
     label_types: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=str))  # parallel
+    # Simulator GPS datum (lat, lon [deg]) of the ground-truth frame's origin; NaN if
+    # unknown. Lets evaluation place the estimate in the ground-truth frame exactly.
+    gps_datum: np.ndarray = field(default_factory=lambda: np.full(2, np.nan))
     name: str = ''
 
     # ----------------------------------------------------------------- features

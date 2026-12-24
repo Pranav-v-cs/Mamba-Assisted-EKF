@@ -1,0 +1,7 @@
+# Muddy patches: wheel spin that grows with speed (odometry over-reads more the faster
+# the robot drives), with sinkage fluctuation. Pairs with the `mud` world preset.
+seed: 0
+events:
+  - {type: mud_slip, name: mud_light, start: 30.0,  duration: 20.0, base: 1.1, k_speed: 0.2}
+  - {type: mud_slip, name: mud_heavy, start: 90.0,  duration: 20.0, base: 1.3, k_speed: 0.6}
+  - {type: mud_slip, name: mud_long,  start: 160.0, duration: 40.0}

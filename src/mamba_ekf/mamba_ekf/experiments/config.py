@@ -16,12 +16,14 @@ from pathlib import Path
 
 import yaml
 
+from mamba_ekf.esekf import NoiseParams
 from mamba_ekf.evaluation.metrics import MetricParams
 from mamba_ekf.localizer import LocalizerParams
 from mamba_ekf.monitor import MonitorParams
 from mamba_ekf.training.train import TrainConfig
 
-METHOD_TYPES = {'fixed', 'nis', 'iae', 'sage_husa', 'learned', 'oracle', 'combined'}
+METHOD_TYPES = {'fixed', 'nis', 'iae', 'sage_husa', 'learned', 'oracle', 'combined',
+                'estimator'}
 
 
 def stable_hash(obj, n=10) -> str:
@@ -58,6 +60,7 @@ class Study:
     reference: str | None = None
     description: str = ''
     sweep: dict | None = None       # {param: label, values: {method: value}}
+    sweeps: list[str] = field(default_factory=list)   # scenario severity sweeps to run
 
 
 @dataclass
@@ -82,6 +85,8 @@ class Experiment:
     device: str = 'auto'
     raw: dict = field(default_factory=dict)
     tuned: dict[str, dict] = field(default_factory=dict)   # method -> {path: value}
+    # severity sweeps: name -> {param, values, injection_seeds, specs: {value: scenario}}
+    sweeps: dict[str, dict] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ hashes
     def model_hash(self, name: str) -> str:
@@ -110,6 +115,34 @@ class Experiment:
             if studies is None or s.name in studies:
                 names += [m for m in s.methods if m not in names]
         return names
+
+
+SWEEP_SEP = '@'     # sweep scenario names are '<sweep>@<value>'
+
+
+def _fill(obj, value):
+    """Replace every '{value}' string in a scenario template with ``value``."""
+    if isinstance(obj, dict):
+        return {k: _fill(v, value) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_fill(v, value) for v in obj]
+    return value if obj == '{value}' else obj
+
+
+def resolve_sweeps(raw: dict) -> dict[str, dict]:
+    """``evaluation.sweeps``: name -> {param, template, values[, injection_seeds]}."""
+    out = {}
+    for name, sw in (raw or {}).items():
+        _check_keys(f'sweep {name}', sw, {'param', 'template', 'values', 'injection_seeds'})
+        if SWEEP_SEP in name or not sw.get('values'):
+            raise ValueError(f'sweep {name}: needs values and a name without {SWEEP_SEP!r}')
+        if '{value}' not in json.dumps(sw.get('template', {})):
+            raise ValueError(f"sweep {name}: template has no '{{value}}' placeholder")
+        specs = {v: {**_fill(sw['template'], v), 'name': f'{name}{SWEEP_SEP}{v}'}
+                 for v in sw['values']}
+        out[name] = {'param': sw.get('param', name), 'values': list(sw['values']),
+                     'injection_seeds': list(sw.get('injection_seeds', [0])), 'specs': specs}
+    return out
 
 
 def tune_grid(spec: dict) -> list[dict]:
@@ -179,15 +212,26 @@ def _resolve_method(name: str, raw: dict, methods_raw: dict, models: dict) -> di
     mtype = spec.get('type')
     if mtype not in METHOD_TYPES:
         raise ValueError(f'method {name}: type must be one of {sorted(METHOD_TYPES)}')
-    common = {'type', 'label', 'localizer', 'sweep_value', 'tune', 'tuned'}
+    # noise / noise_scale: the filter's nominal noise (NoiseParams overrides, and a
+    # factor on every noise parameter, e.g. to study a mis-tuned filter);
+    # metrics: per-method MetricParams overrides (e.g. align: se2 for SLAM)
+    common = {'type', 'label', 'localizer', 'noise', 'noise_scale', 'metrics', 'sweep_value',
+              'tune', 'tuned'}
     allowed = common | {
         'fixed': set(), 'nis': {'sensors', 'ewma_alpha', 'threshold', 'gain', 'max_scale'},
         'iae': {'sensors', 'window', 'min_scale', 'max_scale'},
         'sage_husa': {'sensors', 'b', 'min_scale', 'max_scale'}, 'oracle': {'scale', 'sensors'},
-        'learned': {'model', 'monitor', 'groups'}, 'combined': {'parts'}}[mtype]
+        'learned': {'model', 'monitor', 'groups'}, 'combined': {'parts'},
+        'estimator': {'estimator', 'params'}}[mtype]
     _check_keys(f'method {name}', spec, allowed)
     _check_keys(f'method {name}.localizer', spec.get('localizer', {}),
                 {f.name for f in fields(LocalizerParams)})
+    _check_keys(f'method {name}.noise', spec.get('noise', {}),
+                {f.name for f in fields(NoiseParams)})
+    _check_keys(f'method {name}.metrics', spec.get('metrics', {}),
+                {f.name for f in fields(MetricParams)})
+    if mtype == 'estimator' and not spec.get('estimator'):
+        raise ValueError(f'method {name}: estimator methods need an `estimator` name')
     if mtype == 'learned':
         if spec.get('model') not in models:
             raise ValueError(f'method {name}: unknown model {spec.get("model")!r}')
@@ -208,8 +252,9 @@ def _resolve_method(name: str, raw: dict, methods_raw: dict, models: dict) -> di
             else:
                 part_spec = _resolve_method(f'{name}.part', part, methods_raw, models)
             part_spec.pop('label', None)
-            if part_spec.pop('localizer', None):
-                raise ValueError(f'method {name}: set localizer on the combined method')
+            for key in ('localizer', 'noise', 'noise_scale', 'metrics'):
+                if part_spec.pop(key, None) is not None:
+                    raise ValueError(f'method {name}: set {key} on the combined method')
             parts.append(part_spec)
         spec['parts'] = parts
     return spec
@@ -227,6 +272,7 @@ def load_experiment(path: str) -> Experiment:
     data = raw.get('data', {})
     _check_keys('data', data, {'train', 'eval', 'eval_disturbed', 'tune'})
     ev = raw.get('evaluation', {})
+    sweeps = resolve_sweeps(ev.get('sweeps'))
     tr = raw.get('training', {})
 
     defaults = {**{f.name: f.default for f in fields(TrainConfig)
@@ -241,13 +287,18 @@ def load_experiment(path: str) -> Experiment:
 
     studies = {}
     for sname, s in (raw.get('studies') or {}).items():
-        _check_keys(f'study {sname}', s, {'methods', 'reference', 'description', 'sweep'})
+        _check_keys(f'study {sname}', s, {'methods', 'reference', 'description', 'sweep',
+                                          'sweeps'})
         missing = [m for m in s['methods'] if m not in methods]
         if missing:
             raise ValueError(f'study {sname}: unknown methods {missing}')
         if s.get('reference') and s['reference'] not in s['methods']:
             raise ValueError(f'study {sname}: reference must be one of its methods')
+        unknown = set(s.get('sweeps', [])) - set(sweeps)
+        if unknown:
+            raise ValueError(f'study {sname}: unknown sweeps {sorted(unknown)}')
         studies[sname] = Study(name=sname, methods=list(s['methods']),
+                               sweeps=list(s.get('sweeps', [])),
                                reference=s.get('reference'),
                                description=s.get('description', ''), sweep=s.get('sweep'))
 
@@ -287,4 +338,4 @@ def load_experiment(path: str) -> Experiment:
         metric_params=MetricParams(**metric_kwargs),
         train_seeds=list(tr.get('seeds', [0])),
         models=models, methods=methods, studies=studies,
-        device=raw.get('device', 'auto'), raw=raw)
+        device=raw.get('device', 'auto'), raw=raw, sweeps=sweeps)

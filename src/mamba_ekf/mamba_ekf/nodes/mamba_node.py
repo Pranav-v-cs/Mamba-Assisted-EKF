@@ -12,7 +12,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Imu
 
-from mamba_ekf.features import FEATURES, TARGETS
+from mamba_ekf.features import FEATURES
 from mamba_ekf.imu import planar_imu_msg
 from mamba_ekf.monitor import MambaMonitor, MonitorParams
 from mamba_ekf_interfaces.msg import AdaptiveNoise
@@ -90,7 +90,7 @@ class MambaNode(Node):
         msg = AdaptiveNoise()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.q_scale = msg.r_wheel_scale = msg.r_gps_scale = 1.0
-        msg.channel_names = list(TARGETS)
+        msg.channel_names = list(self.monitor.targets) if self.monitor is not None else []
 
         if self.monitor is not None:
             out = self.monitor.push([self.latest[f] for f in FEATURES])

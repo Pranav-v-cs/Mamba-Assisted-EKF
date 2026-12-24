@@ -21,6 +21,10 @@ from mamba_ekf.geo import EARTH_RADIUS
 # type -> (sensor, default parameters)
 EVENT_TYPES = {
     'wheel_slip':    ('wheel', {'v_factor': 1.5, 'w_factor': 1.0}),
+    # mud: wheel spin grows with speed (v_meas = v (base + k_speed |v|)), plus sinkage
+    # fluctuation; friction-only simulation cannot produce this
+    'mud_slip':      ('wheel', {'base': 1.15, 'k_speed': 0.4, 'w_factor': 1.2,
+                                'noise_std': 0.05}),
     'wheel_noise':   ('wheel', {'v_std': 0.2, 'w_std': 0.2}),
     'wheel_stuck':   ('wheel', {}),      # encoder reports zero motion
     'wheel_dropout': ('wheel', {}),      # no wheel messages
@@ -122,6 +126,10 @@ class DisturbanceInjector:
                 v, w = 0.0, 0.0
             elif e.type == 'wheel_slip':
                 v, w = v * p['v_factor'], w * p['w_factor']
+            elif e.type == 'mud_slip':
+                factor = (p['base'] + p['k_speed'] * abs(v)) \
+                    * (1.0 + self.rng.normal(0.0, p['noise_std']))
+                v, w = v * factor, w * p['w_factor']
             elif e.type == 'wheel_noise':
                 v += self.rng.normal(0.0, p['v_std'])
                 w += self.rng.normal(0.0, p['w_std'])

@@ -1,0 +1,7 @@
+# GNSS outages of increasing length (canopy, tree lines): dead reckoning on IMU and
+# wheel odometry only. Scored by outage drift (error growth per metre travelled).
+seed: 0
+events:
+  - {type: gps_dropout, name: outage_20s, start: 30.0,  duration: 20.0}
+  - {type: gps_dropout, name: outage_40s, start: 90.0,  duration: 40.0}
+  - {type: gps_dropout, name: outage_60s, start: 170.0, duration: 60.0}

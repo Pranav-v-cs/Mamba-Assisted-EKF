@@ -1,10 +1,14 @@
 """Train the Mamba dynamics model on feature arrays from bag_to_npz.
 
-The model sees a window of features and predicts the target channels one step
-ahead at every position. The last ``--val-fraction`` of each recording is held
-out; residual std on that split becomes the nominal mismatch scale. Windows
-overlapping labelled disturbances are excluded: the model learns nominal
-behaviour only.
+The model sees a window of features and predicts the task's target channels at
+every position (mamba_ekf.features.TASKS). The default 'consistency' task predicts
+what each sensor should read now from the commands and the other sensor; the legacy
+'autoregressive' task predicts every channel one step ahead from all channels. The
+last ``--val-fraction`` of each recording is held out; residual std on that split
+becomes the nominal mismatch scale. Windows overlapping labelled disturbances are
+excluded: the model learns nominal behaviour only. Every model is also scored against
+a linear least-squares predictor on the same inputs (``linear_val_mse``): a learned
+model that cannot beat it has not learned dynamics.
 
     ros2 run mamba_ekf train_dynamics data/*.npz -o models/dynamics.pt
     ros2 run mamba_ekf train_dynamics data/*.npz --arch gru --seed 1 -o models/gru_s1.pt
@@ -20,30 +24,38 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from mamba_ekf.features import FEATURES, TARGET_IDX
-from mamba_ekf.models import ARCHS, build_model, count_parameters, save_checkpoint
+from mamba_ekf.features import FEATURES, TASKS, Task
+from mamba_ekf.models import (ARCHS, build_model, count_parameters, load_checkpoint,
+                              save_checkpoint)
 from mamba_ekf.recording import Recording
 
 
 class WindowDataset(Dataset):
-    """Sliding windows over normalised sequences: input x[t:t+L], target x[t+1:t+L+1]."""
+    """Sliding windows over normalised sequences: input x[t:t+L], target
+    x[t+h:t+L+h, target_idx] for horizon h (1: next step, 0: same step)."""
 
     def __init__(self, sequences: list[np.ndarray], window: int, stride: int,
-                 masks: list[np.ndarray] | None = None):
+                 masks: list[np.ndarray] | None = None,
+                 target_idx: list[int] | None = None, horizon: int = 1):
         self.sequences = sequences
         self.window = window
+        self.horizon = horizon
+        self.target_idx = TASKS['autoregressive'].target_idx if target_idx is None \
+            else list(target_idx)
         masks = masks or [np.zeros(len(s), dtype=bool) for s in sequences]
+        span = window + horizon
         self.index = [(i, s) for i, seq in enumerate(sequences)
-                      for s in range(0, len(seq) - window - 1, stride)
-                      if not masks[i][s:s + window + 1].any()]
+                      for s in range(0, len(seq) - span, stride)
+                      if not masks[i][s:s + span].any()]
 
     def __len__(self):
         return len(self.index)
 
     def __getitem__(self, k):
         i, s = self.index[k]
-        chunk = self.sequences[i][s:s + self.window + 1]
-        return torch.from_numpy(chunk[:-1]), torch.from_numpy(chunk[1:, TARGET_IDX])
+        chunk = self.sequences[i][s:s + self.window + self.horizon]
+        return (torch.from_numpy(chunk[:self.window]),
+                torch.from_numpy(chunk[self.horizon:, self.target_idx]))
 
 
 def load_sequences(paths: list[str], margin: float):
@@ -72,8 +84,124 @@ def evaluate(model, loader, device, in_mask=1.0):
     return (sq_err / count).sqrt().cpu().numpy()   # per-channel RMSE (normalised units)
 
 
+def linear_baseline(task: Task, train: list[np.ndarray], train_masks: list[np.ndarray],
+                    val: list[np.ndarray], val_masks: list[np.ndarray],
+                    input_mask: np.ndarray) -> np.ndarray:
+    """Per-target validation MSE (normalised units) of a least-squares linear predictor
+    that sees, for each head, the same input channels as the model at the current row
+    only (no history): the floor a learned dynamics model has to beat."""
+
+    def rows(seqs, masks):
+        h = task.horizon
+        xs, ys = [], []
+        for s, m in zip(seqs, masks):
+            ok = ~(m[:len(s) - h] | m[h:])
+            xs.append(s[:len(s) - h][ok] * input_mask)
+            ys.append(s[h:][ok][:, task.target_idx])
+        return np.concatenate(xs), np.concatenate(ys)
+
+    xt, yt = rows(train, train_masks)
+    xv, yv = rows(val, val_masks)
+    pred = np.empty_like(yv)
+    col = 0
+    for head, mask in zip(task.heads, task.head_masks()):
+        cols = [j for j, keep in enumerate(np.asarray(mask) * input_mask) if keep]
+        n = len(head.targets)
+        a = np.column_stack([xt[:, cols], np.ones(len(xt))])
+        coef = np.linalg.lstsq(a, yt[:, col:col + n], rcond=None)[0]
+        pred[:, col:col + n] = np.column_stack([xv[:, cols], np.ones(len(xv))]) @ coef
+        col += n
+    return ((pred - yv) ** 2).mean(axis=0)
+
+
+def _valid_ends(mask: np.ndarray, window: int, horizon: int) -> np.ndarray:
+    """Rows t whose window [t - window + 1, t + horizon] has no disturbed row."""
+    bad = np.concatenate([[0], np.cumsum(mask)])
+    t = np.arange(window - 1, len(mask) - horizon)
+    return t[bad[t + horizon + 1] == bad[t - window + 1]]
+
+
+def lagged_linear_mse(task: Task, train: list[np.ndarray], train_masks: list[np.ndarray],
+                      val: list[np.ndarray], val_masks: list[np.ndarray],
+                      input_mask: np.ndarray, lags: int, window: int,
+                      ridge: float = 1e-6) -> np.ndarray:
+    """Per-target validation MSE of a linear predictor that sees each head's inputs at the
+    last ``lags`` rows (finite impulse response), scored on the rows that end a full,
+    undisturbed ``window``: the rows on which a model of that window is used."""
+    lags = min(lags, window)
+    out, col = [], 0
+    for head, head_mask in zip(task.heads, task.head_masks()):
+        cols = np.flatnonzero(np.asarray(head_mask) * input_mask)
+        idx = task.target_idx[col:col + len(head.targets)]
+        col += len(head.targets)
+
+        def rows(s, m):
+            t = _valid_ends(m, window, task.horizon)
+            x = s[t[:, None] - np.arange(lags)][:, :, cols].reshape(len(t), -1)
+            return (np.column_stack([x, np.ones(len(t))]).astype(np.float64),
+                    s[t + task.horizon][:, idx].astype(np.float64))
+
+        n = lags * len(cols) + 1
+        xx, xy, count = np.zeros((n, n)), np.zeros((n, len(idx))), 0
+        for s, m in zip(train, train_masks):          # normal equations, one run at a time
+            x, y = rows(s, m)
+            xx += x.T @ x
+            xy += x.T @ y
+            count += len(x)
+        coef = np.linalg.solve(xx + ridge * max(count, 1) * np.eye(n), xy)
+        err = [y - x @ coef for x, y in (rows(s, m) for s, m in zip(val, val_masks))]
+        out.append((np.concatenate(err) ** 2).mean(axis=0))
+    return np.concatenate(out)
+
+
+HISTORY_LAGS = (1, 20, 100)
+
+
+@torch.no_grad()
+def history_baseline(ckpt_path: str, data: list[str], device: str = 'auto',
+                     lags=HISTORY_LAGS, batch_size: int = 512,
+                     cache: dict | None = None) -> dict:
+    """Compare a trained model with linear predictors that also see past samples.
+
+    Both are scored on identical validation rows, using the model's output at the end of
+    a full window, as the filter does. Returns MSEs averaged over targets (normalised
+    units): ``net`` and ``linear`` = {lags: mse}. Needs no retraining. The linear fits do
+    not depend on architecture or seed; pass a dict as ``cache`` to reuse them.
+    """
+    device = torch.device(device if device != 'auto'
+                          else 'cuda' if torch.cuda.is_available() else 'cpu')
+    model, ckpt = load_checkpoint(ckpt_path, device)
+    cfg = TrainConfig(**ckpt['train_config'])
+    task, window, h = TASKS[ckpt['task']], cfg.window, ckpt['horizon']
+    seqs, masks, _ = load_sequences(select_runs(data, cfg.train_runs), cfg.label_margin)
+    mean, std = np.asarray(ckpt['feature_mean']), np.asarray(ckpt['feature_std'])
+    seqs = [((s - mean) / std).astype(np.float32) for s in seqs]
+    split = [int(len(s) * (1.0 - cfg.val_fraction)) for s in seqs]
+    train, val = [s[:k] for s, k in zip(seqs, split)], [s[k:] for s, k in zip(seqs, split)]
+    train_m, val_m = [m[:k] for m, k in zip(masks, split)], [m[k:] for m, k in zip(masks, split)]
+    input_mask = np.asarray(ckpt['input_mask'], dtype=np.float32)
+
+    sq, n = 0.0, 0
+    for s, m in zip(val, val_m):
+        ends = _valid_ends(m, window, h)
+        for i in range(0, len(ends), batch_size):
+            t = ends[i:i + batch_size]
+            x = torch.from_numpy(s[t[:, None] + np.arange(1 - window, 1)] * input_mask)
+            err = model(x.to(device))[:, -1].cpu().numpy() - s[t + h][:, task.target_idx]
+            sq = sq + (err ** 2).sum(axis=0)
+            n += len(t)
+    cache = {} if cache is None else cache
+    key = (tuple(data), task.name, window, cfg.train_runs, cfg.val_fraction,
+           cfg.label_margin, tuple(input_mask.tolist()), tuple(lags))
+    if key not in cache:
+        cache[key] = {k: float(lagged_linear_mse(task, train, train_m, val, val_m, input_mask,
+                                                 k, window).mean()) for k in lags}
+    return {'net': float(np.mean(sq / n)), 'linear': cache[key], 'rows': n}
+
+
 @dataclass
 class TrainConfig:
+    task: str = 'consistency'     # what the model predicts; see mamba_ekf.features.TASKS
     arch: str = 'mamba'
     model: dict = field(default_factory=dict)     # architecture kwargs (d_model, ...)
     window: int = 100
@@ -86,7 +214,19 @@ class TrainConfig:
     weight_decay: float = 0.01
     seed: int = 0
     drop_features: list[str] = field(default_factory=list)   # input ablation
+    train_runs: int = 0           # use only this many recordings (0 = all); nested subsets
     device: str = 'auto'
+
+
+def select_runs(data: list[str], n: int) -> list[str]:
+    """The first ``n`` recordings of a fixed shuffle, so smaller sets are subsets of larger
+    ones (1 in 2 in 4 ...) and a training-data-size sweep varies only the amount of data."""
+    if not n:
+        return list(data)
+    if n > len(data):
+        raise ValueError(f'train_runs={n} but only {len(data)} training recordings')
+    order = np.random.default_rng(0).permutation(len(data))
+    return [sorted(data)[i] for i in order[:n]]
 
 
 def seed_everything(seed: int):
@@ -101,10 +241,15 @@ def train_model(data: list[str], cfg: TrainConfig, out: str, log=print) -> dict:
     unknown = set(cfg.drop_features) - set(FEATURES)
     if unknown:
         raise ValueError(f'unknown features to drop: {sorted(unknown)}')
+    if cfg.task not in TASKS:
+        raise ValueError(f'unknown task {cfg.task!r}; expected one of {sorted(TASKS)}')
+    task = TASKS[cfg.task]
+    target_idx = task.target_idx
     seed_everything(cfg.seed)
     device = torch.device(cfg.device if cfg.device != 'auto'
                           else 'cuda' if torch.cuda.is_available() else 'cpu')
 
+    data = select_runs(data, cfg.train_runs)
     seqs, masks, rate_hz = load_sequences(data, cfg.label_margin)
     split = [int(len(s) * (1.0 - cfg.val_fraction)) for s in seqs]
     train_raw = [s[:k] for s, k in zip(seqs, split)]
@@ -120,23 +265,33 @@ def train_model(data: list[str], cfg: TrainConfig, out: str, log=print) -> dict:
     def normalise(s):
         return (s - mean) / std
 
-    train_ds = WindowDataset([normalise(s) for s in train_raw], cfg.window, cfg.stride,
-                             train_mask)
-    val_ds = WindowDataset([normalise(s) for s in val_raw], cfg.window, cfg.window, val_mask)
+    train_norm = [normalise(s) for s in train_raw]
+    val_norm = [normalise(s) for s in val_raw]
+    train_ds = WindowDataset(train_norm, cfg.window, cfg.stride, train_mask,
+                             target_idx, task.horizon)
+    val_ds = WindowDataset(val_norm, cfg.window, cfg.window, val_mask,
+                           target_idx, task.horizon)
     if len(train_ds) == 0 or len(val_ds) == 0:
         raise ValueError('not enough data for the chosen window / validation split')
     gen = torch.Generator().manual_seed(cfg.seed)
     train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, drop_last=True,
                           generator=gen)
     val_dl = DataLoader(val_ds, batch_size=cfg.batch_size)
-    in_mask = torch.from_numpy(input_mask).to(device)
 
     backend = 'auto' if device.type == 'cuda' else 'ref'
-    model = build_model(cfg.arch, len(FEATURES), len(TARGET_IDX), backend=backend,
-                        **cfg.model).to(device)
+    heads = None
+    if len(task.heads) > 1:
+        heads = [{'n_out': len(h.targets), 'input_mask': m}
+                 for h, m in zip(task.heads, task.head_masks())]
+    elif task.heads[0].inputs != FEATURES:
+        input_mask = input_mask * np.asarray(task.head_masks()[0], dtype=np.float32)
+    in_mask = torch.from_numpy(input_mask).to(device)
+    model = build_model(cfg.arch, len(FEATURES), len(target_idx), backend=backend,
+                        heads=heads, **cfg.model).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.epochs)
-    log(f'{cfg.arch} seed={cfg.seed}: {len(train_ds)} train / {len(val_ds)} val windows, '
+    log(f'{cfg.arch} ({cfg.task}) seed={cfg.seed}: '
+        f'{len(train_ds)} train / {len(val_ds)} val windows, '
         f'{count_parameters(model)} params, {model.backend} backend on {device}')
 
     best, best_state, history = float('inf'), None, []
@@ -162,14 +317,23 @@ def train_model(data: list[str], cfg: TrainConfig, out: str, log=print) -> dict:
     train_seconds = time.perf_counter() - start
 
     model.load_state_dict(best_state)
-    residual_std = evaluate(model, val_dl, device, in_mask) * std[TARGET_IDX]  # physical units
+    val_rmse = evaluate(model, val_dl, device, in_mask)
+    residual_std = val_rmse * std[target_idx]                 # physical units
+    linear = linear_baseline(task, train_norm, train_mask, val_norm, val_mask, input_mask)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     summary = {'val_mse': best, 'params': count_parameters(model),
-               'train_seconds': train_seconds}
+               'train_seconds': train_seconds,
+               'linear_val_mse': float(linear.mean()),
+               # 1 - model / linear: > 0 means the network beats the linear predictor
+               'skill': float(1.0 - best / max(float(linear.mean()), 1e-12)),
+               'val_mse_per_target': dict(zip(task.targets, map(float, val_rmse ** 2))),
+               'linear_mse_per_target': dict(zip(task.targets, map(float, linear)))}
     save_checkpoint(out, model, mean, std, residual_std, extra={
         'window': cfg.window, 'rate_hz': rate_hz, 'input_mask': input_mask,
+        'task': task.name, 'targets': list(task.targets), 'horizon': task.horizon,
         'train_config': asdict(cfg), 'history': history, **summary})
-    log(f'saved {out}; residual std per target: {np.round(residual_std, 4)}')
+    log(f'saved {out}; residual std per target: {np.round(residual_std, 4)}; '
+        f'val mse {best:.4f} vs linear {linear.mean():.4f} (skill {summary["skill"]:+.2f})')
     return summary
 
 
@@ -178,6 +342,9 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('data', nargs='+', help='.npz files from bag_to_npz')
     ap.add_argument('-o', '--out', default='models/dynamics.pt')
+    ap.add_argument('--task', default='consistency', choices=sorted(TASKS),
+                    help='consistency: each sensor from the commands and the other sensor; '
+                         'autoregressive: every channel one step ahead (legacy)')
     ap.add_argument('--arch', default='mamba', choices=sorted(ARCHS))
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--window', type=int, default=100)
@@ -200,7 +367,7 @@ def main():
     if args.d_state is not None:
         model_kwargs['d_state'] = args.d_state
     cfg = TrainConfig(
-        arch=args.arch, model=model_kwargs, window=args.window, stride=args.stride,
+        task=args.task, arch=args.arch, model=model_kwargs, window=args.window, stride=args.stride,
         val_fraction=args.val_fraction, label_margin=args.label_margin, epochs=args.epochs,
         batch_size=args.batch_size, lr=args.lr, seed=args.seed, device=args.device,
         drop_features=[f for f in args.drop_features.split(',') if f])

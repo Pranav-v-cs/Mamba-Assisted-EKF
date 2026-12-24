@@ -30,7 +30,7 @@ from rosidl_runtime_py.utilities import get_message
 
 from mamba_ekf.imu import planar_imu_msg
 from mamba_ekf.recording import LABEL_SEP, Recording
-from mamba_ekf.world import label_slip_zones, load_world
+from mamba_ekf.world import label_slip_zones, load_world, world_datum
 
 
 def yaw_from_quaternion(q) -> float:
@@ -137,7 +137,9 @@ def main():
         if args.world:
             if not len(rec.gt_t):
                 raise SystemExit(f'{bag}: --world needs ground truth ({args.gt_topic})')
-            visited = label_slip_zones(rec, load_world(args.world), args.zone_margin)
+            world = load_world(args.world)
+            visited = label_slip_zones(rec, world, args.zone_margin)
+            rec.gps_datum = world_datum(world)    # GT-frame origin, for exact evaluation
             print(f'{bag}: robot crossed {visited} slip zone(s)')
         dest = out / f'{rec.name}.npz'
         rec.save(dest, rate_hz=args.rate)

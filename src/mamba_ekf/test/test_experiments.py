@@ -224,6 +224,12 @@ def test_run_experiment_end_to_end(tmp_path):
     runner.stage_train(exp, out, None, log=logs.append)
     assert len(list((out / 'models').glob('*.pt'))) == 3 * 2       # 3 models x 2 seeds
 
+    runner.stage_baseline(exp, out, None, log=logs.append)
+    hist = json.loads((out / 'models' / 'history_baseline.json').read_text())
+    assert len(hist) == 3 * 2
+    assert all(np.isfinite([h['net'], *h['linear'].values()]).all() and h['rows'] > 0
+               for h in hist.values())
+
     with pytest.raises(SystemExit, match='tune stage'):
         runner.stage_eval(exp, out, None, n_jobs=1, log=logs.append)
     untuned_hash = exp.method_hash('mamba')
@@ -263,6 +269,7 @@ def test_run_experiment_end_to_end(tmp_path):
     assert row.ci_lo <= row['mean'] <= row.ci_hi and np.isfinite(row.seed_std)
     assert np.isnan(summary[(summary.method == 'fixed')].seed_std).all()
     report = (adir / 'report.md').read_text()
+    assert 'Skill, history' in report and (adir / 'tables/training.tex').exists()
     assert 'Statistical unit:** recording' in report and 'smallest attainable' in report
     assert 'Tuning:**' in report and 'recovery time' in report
     tex = (adir / 'tables/comparison_rmse.tex').read_text()

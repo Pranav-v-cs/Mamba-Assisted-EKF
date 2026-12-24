@@ -4,15 +4,22 @@ import torch
 
 from mamba_ekf.models.baselines import (GRUDynamics, LSTMDynamics, MLPDynamics,
                                         TCNDynamics, TransformerDynamics)
+from mamba_ekf.models.grouped import GroupedDynamics
 from mamba_ekf.models.mamba_dynamics import MambaDynamics, cuda_backend_available
 
 ARCHS = {cls.arch: cls for cls in (MambaDynamics, GRUDynamics, LSTMDynamics,
                                    TransformerDynamics, TCNDynamics, MLPDynamics)}
 
 
-def build_model(arch: str, n_in: int, n_out: int, backend: str = 'auto', **config):
+def build_model(arch: str, n_in: int, n_out: int, backend: str = 'auto', heads=None,
+                **config):
+    """``heads`` (list of {'n_out', 'input_mask'}) builds a GroupedDynamics of ``arch``
+    sub-networks, one per head; see mamba_ekf.models.grouped."""
     if arch not in ARCHS:
         raise ValueError(f'unknown architecture {arch!r}; expected one of {sorted(ARCHS)}')
+    if heads:
+        return GroupedDynamics(n_in, n_out, heads, lambda i, o: build_model(
+            arch, i, o, backend=backend, **config))
     if arch == 'mamba':
         return MambaDynamics(n_in, n_out, backend=backend, **config)
     return ARCHS[arch](n_in, n_out, **config)

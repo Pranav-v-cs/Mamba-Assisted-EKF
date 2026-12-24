@@ -231,8 +231,10 @@ approximation on mild slopes and is to be quantified on rough terrain.
 Slip is measured as the difference between wheel-odometry speed and ground-truth speed. Expected
 regimes: near-zero slip on dry soil at normal speed; growing slip during acceleration and turns;
 large, sustained slip in wet or muddy zones where wheel rotation continues without forward motion.
-Current simulation evidence (two-wheel model): odometry reads about 20% high on flat ground with
-no slip zone, which is to be explained before it is used as a baseline (see Section 10).
+Simulation check (two-wheel model, December 2026): on a perfectly flat world, wheel odometry
+matches ground truth to 0.1% in distance and speed and the gyro to 0.1% in yaw rate; on the
+generated terrains, speed agrees within 0.5% and wheel yaw rate within about ±5% (caster and
+uneven ground). An earlier "20% high" observation did not reproduce.
 
 ---
 
@@ -300,8 +302,8 @@ All seven approaches are listed. Only items 5 and 6 are implemented (in the plan
   (Sections 2 and 3).
 - **Sensors:** same as 5.5, plus command input for the model.
 - **Outputs:** same as 5.5 plus the mismatch score and scale factors.
-- **Status:** the inference path and the scaling into the ESEKF are implemented; no trained model
-  exists yet, so the filter currently runs at nominal scale.
+- **Status:** implemented and trained (`models/dynamics.pt`); a preliminary held-out comparison
+  against the fixed ESEKF exists (`results/demo/heldout20`), the full paper experiments are pending.
 - **Limitations:** depends on the quality of the training data (simulation); latency budget on the
   target hardware not yet measured.
 
@@ -446,8 +448,8 @@ These are open. No answer is assumed here.
   been measured on a development laptop; the embedded target (for example a Raspberry Pi) is not
   yet benchmarked.
 - **Is the simulated wheel slip realistic?** Unknown. Friction coefficients are not a soil model.
-- **Why does odometry read about 20% high on flat ground?** Under investigation; it affects the
-  baseline and must be explained first.
+- ~~Why does odometry read about 20% high on flat ground?~~ Resolved: it does not reproduce
+  (see Section 4); odometry matches ground truth to 0.1% on flat ground.
 - **Gazebo GUI and sensor rendering on macOS.** The Ogre Metal shader compile fails in this build;
   this blocks camera and GPU-lidar simulation on the development Mac.
 

@@ -20,6 +20,11 @@ def load_world(path) -> dict:
     return json.loads(Path(path).read_text())
 
 
+def world_datum(world: dict) -> np.ndarray:
+    """GPS datum (lat, lon [deg]) of the world origin, i.e. of the ground-truth frame."""
+    return np.array([float(world['latitude_deg']), float(world['longitude_deg'])])
+
+
 def arena_half_size(world: dict) -> float:
     return 0.5 * float(world['size_m'])
 

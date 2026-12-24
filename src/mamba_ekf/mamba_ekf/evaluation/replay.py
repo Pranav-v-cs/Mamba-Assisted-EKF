@@ -81,6 +81,7 @@ class ReplayResult:
     t: np.ndarray               # estimate times (one per IMU sample)
     state: np.ndarray           # (N, 4) x, y, yaw, v
     std: np.ndarray             # (N, 3) 1-sigma of x, y, yaw
+    cov_xy: np.ndarray          # (N,) x-y position covariance (for position NEES)
     tick_t: np.ndarray          # adapter tick times
     scales: np.ndarray          # (M, 3) q, r_wheel, r_gps at each tick
     mismatch: np.ndarray        # (M,) adapter anomaly score
@@ -89,6 +90,7 @@ class ReplayResult:
     gps_rejected: int
     first_gps_t: float          # ENU origin is the robot position at this time
     adaptive: bool              # False for the fixed-noise baseline
+    enu_origin: tuple = (float('nan'), float('nan'))   # (lat, lon) [deg] of the ENU origin
 
 
 def replay(rec: Recording, adapter=None, noise: NoiseParams | None = None,
@@ -119,7 +121,7 @@ def replay(rec: Recording, adapter=None, noise: NoiseParams | None = None,
 
     has_cov = len(rec.gps_cov) == len(rec.gps_t)
     has_status = len(rec.gps_status) == len(rec.gps_t)
-    est_t, states, stds = [], [], []
+    est_t, states, stds, covs = [], [], [], []
     scales, mismatch, latency = [], [], []
     start = time.perf_counter()
     for k in order:
@@ -130,6 +132,7 @@ def replay(rec: Recording, adapter=None, noise: NoiseParams | None = None,
             est_t.append(t)
             states.append(x[[PX, PY, YAW, V]].copy())
             stds.append(np.sqrt(np.diag(P)[[PX, PY, YAW]]))
+            covs.append(P[PX, PY])
             continue
         if kind == WHEEL:
             adapter.on_update('wheel', t, loc.on_wheel(*rec.wheel[i]))
@@ -151,8 +154,11 @@ def replay(rec: Recording, adapter=None, noise: NoiseParams | None = None,
 
     return ReplayResult(
         t=np.asarray(est_t), state=np.asarray(states), std=np.asarray(stds),
+        cov_xy=np.asarray(covs),
         tick_t=tick_t, scales=np.asarray(scales).reshape(-1, 3),
         mismatch=np.asarray(mismatch), latency=np.asarray(latency), wall_time=wall,
         gps_rejected=loc.gps_rejected,
         first_gps_t=float(rec.gps_t[0]) if len(rec.gps_t) else float('nan'),
+        enu_origin=(tuple(float(np.degrees(a)) for a in loc.enu.origin)
+                    if loc.enu.origin is not None else (float('nan'), float('nan'))),
         adaptive=type(adapter) is not Adapter)

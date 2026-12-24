@@ -40,12 +40,14 @@ def launch_setup(context):
         PythonLaunchDescriptionSource(str(Path(get_package_share_directory('mamba_ekf_sim'))
                                           / 'launch' / 'sim.launch.py')),
         launch_arguments={'world': str(world), 'x': arg['x'], 'y': arg['y'],
-                          'headless': arg['headless']}.items())
+                          'headless': arg['headless'], 'base': arg['base'],
+                          'seed': arg['seed']}.items())
     actions = [sim]
 
     drive = Node(package='mamba_ekf', executable='drive', output='screen',
                  parameters=[{'use_sim_time': True, 'seed': int(arg['seed']),
                               'duration': float(arg['duration']),
+                              'profile': arg['drive_profile'],
                               'world_json': str(world_json) if world_json.is_file() else ''}])
     actions += [drive, RegisterEventHandler(OnProcessExit(target_action=drive,
                                                           on_exit=[Shutdown()]))]
@@ -78,5 +80,10 @@ def generate_launch_description():
         DeclareLaunchArgument('x', default_value='0.0'),
         DeclareLaunchArgument('y', default_value='0.0'),
         DeclareLaunchArgument('headless', default_value='true', description='no Gazebo GUI'),
+        DeclareLaunchArgument('base', default_value='ideal',
+                              description='robot base: ideal (DiffDrive) | motor (torque-'
+                                          'limited motors, encoder odometry)'),
+        DeclareLaunchArgument('drive_profile', default_value='nominal',
+                              description='driving profile (nominal | aggressive)'),
         OpaqueFunction(function=launch_setup),
     ])

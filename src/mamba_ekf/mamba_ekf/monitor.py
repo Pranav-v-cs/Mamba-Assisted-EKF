@@ -5,6 +5,11 @@ Call ``push`` once per sample period with the latest feature vector, or use
 ``predict_sequence`` to compute the same predictions for a whole recording in
 one batched pass (valid because the model only sees sensor data, never the
 filter state).
+
+The checkpoint's task (mamba_ekf.features.TASKS) sets the predicted channels, the
+noise-scale groups and the horizon: with horizon 1 the prediction for sample i uses
+samples before i; with horizon 0 (consistency task) it also uses sample i, whose own
+target channels the model never sees.
 """
 
 import time
@@ -14,7 +19,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import torch
 
-from mamba_ekf.features import GROUPS, TARGET_IDX
+from mamba_ekf.features import task_from_checkpoint
 from mamba_ekf.mismatch import MismatchDetector
 from mamba_ekf.models import load_checkpoint
 from mamba_ekf.models.baselines import StreamingNotSupported
@@ -59,11 +64,18 @@ class MambaMonitor:
         self.rate_hz = ckpt.get('rate_hz')
         self.arch = ckpt.get('arch', 'mamba')
         self.residual_std = ckpt['residual_std'].numpy()
-        self.groups = GROUPS if groups is None else groups
+        self.task = task_from_checkpoint(ckpt)
+        self.horizon = int(ckpt.get('horizon', self.task.horizon))
+        self.targets = self.task.targets
+        self.target_idx_np = np.asarray(self.task.target_idx)
+        if len(self.residual_std) != len(self.targets):
+            raise ValueError(f'{model_path}: {len(self.residual_std)} residual stds for '
+                             f'{len(self.targets)} targets of task {self.task.name!r}')
+        self.groups = self.task.groups if groups is None else groups
         mask = ckpt.get('input_mask')
         self.input_mask = (torch.as_tensor(mask, dtype=torch.float32, device=self.device)
                            if mask is not None else torch.ones_like(self.mean))
-        self.target_idx = torch.tensor(TARGET_IDX, device=self.device)
+        self.target_idx = torch.tensor(self.target_idx_np, device=self.device)
         if self.params.mode == 'stream':
             try:
                 self.model.init_state()
@@ -83,7 +95,7 @@ class MambaMonitor:
 
     def reset(self):
         self.detector = self.make_detector()
-        self.buffer = deque(maxlen=self.params.window + 1)
+        self.buffer = deque(maxlen=self.params.window + self.horizon)
         self.state = self.model.init_state() if self.params.mode == 'stream' else None
         self.pending = None           # streaming prediction for the next sample
         self.steps = 0
@@ -99,18 +111,22 @@ class MambaMonitor:
             self.buffer.append(features)
             if len(self.buffer) < self.buffer.maxlen:
                 return None
-            history = torch.from_numpy(np.asarray(self.buffer)[:-1]).to(self.device)
-            y = self.model(self.normalise(history).unsqueeze(0))[0, -1]
+            history = np.asarray(self.buffer)[:self.params.window]
+            y = self.model(self.normalise(
+                torch.from_numpy(history).to(self.device)).unsqueeze(0))[0, -1]
             predicted = self.denormalise_targets(y)
         else:
-            predicted = self.pending
             x = torch.from_numpy(features).to(self.device)
-            self.pending = self.denormalise_targets(
+            y = self.denormalise_targets(
                 self.model.step(self.normalise(x).unsqueeze(0), self.state)[0])
-            if predicted is None or self.steps <= self.params.window:
+            if self.horizon == 0:
+                predicted = y
+            else:
+                predicted, self.pending = self.pending, y
+            if predicted is None or self.steps < self.params.window + self.horizon:
                 return None
 
-        scales = self.detector.update(predicted, features[TARGET_IDX])
+        scales = self.detector.update(predicted, features[self.target_idx_np])
         return MonitorOutput(
             scales=scales,
             mismatch_score=max(self.detector.group_scores().values(), default=0.0),
@@ -122,22 +138,25 @@ class MambaMonitor:
     def predict_sequence(self, features: np.ndarray, batch_size: int = 64) -> np.ndarray:
         """Predictions ``push`` would make for each row of ``features`` (NaN while warming up).
 
-        Row i is predicted from rows [i - window, i) in window mode, or from all rows
-        before i in stream mode. Does not touch the live state.
+        With horizon h, row i is predicted from rows [i - window + 1 - h, i - h] in
+        window mode, or from all rows up to i - h in stream mode; the first ``window - 1
+        + h`` rows stay NaN. Does not touch the live state.
         """
-        n, w = len(features), self.params.window
-        out = np.full((n, len(TARGET_IDX)), np.nan, dtype=np.float32)
-        if n <= w:
+        n, w, h = len(features), self.params.window, self.horizon
+        out = np.full((n, len(self.targets)), np.nan, dtype=np.float32)
+        first = w - 1 + h                                       # first predicted row
+        if n <= first:
             return out
         x = self.normalise(torch.as_tensor(features, dtype=torch.float32, device=self.device))
         if self.params.mode == 'stream':
-            y = self.model(x.unsqueeze(0))[0]                   # y[i] predicts row i + 1
-            out[w:] = self.denormalise_targets(y[w - 1:n - 1])
+            y = self.model(x.unsqueeze(0))[0]                   # y[j] predicts row j + h
+            out[first:] = self.denormalise_targets(y[w - 1:n - h])
             return out
         windows = x.unfold(0, w, 1).transpose(1, 2)            # (n - w + 1, w, f)
-        for start in range(0, n - w, batch_size):
-            chunk = windows[start:min(start + batch_size, n - w)]
-            out[w + start:w + start + len(chunk)] = self.denormalise_targets(
+        count = n - first                                       # windows ending at i - h
+        for start in range(0, count, batch_size):
+            chunk = windows[start:min(start + batch_size, count)]
+            out[first + start:first + start + len(chunk)] = self.denormalise_targets(
                 self.model(chunk)[:, -1])
         return out
 

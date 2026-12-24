@@ -230,13 +230,30 @@ def generate(args):
         "latitude_deg": args.latitude,
         "longitude_deg": args.longitude,
         "slip_zones": slip_zones,
+        "preset": getattr(args, "preset", None),
     }
     (out / f"{name}.json").write_text(json.dumps(params, indent=2))
     print(f"Wrote {out / (name + '.sdf')}")
 
 
+# Field-condition presets: defaults for the flags below (explicit flags still win).
+# Friction is Coulomb mu only; "mud" pairs low-friction zones with the speed-dependent
+# mud_slip odometry disturbance (config/scenarios/mud.yaml) for the soil behaviour that
+# friction cannot produce.
+PRESETS = {
+    "dry":   {"amplitude": 2.0, "roughness_beta": 3.0, "mu": 1.0, "num_slip_zones": 0},
+    "wet":   {"amplitude": 3.0, "roughness_beta": 2.5, "mu": 0.6, "num_slip_zones": 6,
+              "zone_size": 10.0, "slip_mu": 0.2},
+    "rough": {"amplitude": 6.0, "roughness_beta": 2.0, "mu": 0.9, "num_slip_zones": 0},
+    "mud":   {"amplitude": 3.0, "roughness_beta": 2.5, "mu": 0.7, "num_slip_zones": 6,
+              "zone_size": 12.0, "slip_mu": 0.08},
+}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Generate a seeded procedural terrain world for Gazebo.")
+    parser.add_argument("--preset", choices=sorted(PRESETS),
+                        help="field condition: sets defaults for the terrain and friction flags")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--output-dir", default="worlds")
     parser.add_argument("--size", type=float, default=100.0, help="terrain edge length (m)")
@@ -254,6 +271,9 @@ def main(argv=None):
                         help="ground texture tile edge (m)")
     parser.add_argument("--latitude", type=float, default=12.9716)
     parser.add_argument("--longitude", type=float, default=77.5946)
+    known, _ = parser.parse_known_args(argv)
+    if known.preset:
+        parser.set_defaults(**PRESETS[known.preset])
     generate(parser.parse_args(argv))
 
 

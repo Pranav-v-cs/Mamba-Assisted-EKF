@@ -6,7 +6,7 @@ operating range), approached with acceleration limits like a real base controlle
 Near the edge of the terrain it turns back towards the centre.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -27,6 +27,23 @@ class DriveParams:
     arena_half: float = 0.0         # m; 0 disables the boundary
     margin: float = 10.0            # m; start turning back this far from the edge
     k_heading: float = 1.5          # turn-back heading gain
+
+
+# Named driving profiles: overrides of DriveParams. `aggressive` is the manoeuvre stress
+# test: harder accelerations, sharper and faster turns, short segments, frequent stops
+# and spins, and speeds above the nominal training range (v_max 1.5 m/s). Recorded with
+# no disturbances, it measures false alarms caused by manoeuvres rather than faults.
+PROFILES = {
+    'nominal': {},
+    'aggressive': {'v_max': 2.2, 'w_max': 1.5, 'accel_max': 2.0, 'alpha_max': 4.0,
+                   'segment_min': 1.0, 'segment_max': 3.0, 'p_stop': 0.15, 'p_spin': 0.15},
+}
+
+
+def profile_params(name: str, base: DriveParams | None = None) -> DriveParams:
+    if name not in PROFILES:
+        raise ValueError(f'unknown driving profile {name!r}; known: {sorted(PROFILES)}')
+    return replace(base or DriveParams(), **PROFILES[name])
 
 
 class RandomDriver:

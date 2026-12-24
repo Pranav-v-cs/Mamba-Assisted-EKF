@@ -4,6 +4,7 @@
 
 Stages (all cached and resumable; rerunning only computes what is missing):
   train    every model used by the selected studies x training seed
+  baseline each trained model against linear predictors with and without history
   tune     grid search of each method's ``tune`` parameters on the held-out tuning
            split (data.tune); the best values are then used by eval and analyze
   eval     every method x training seed x episode, where an episode is a clean
@@ -25,6 +26,7 @@ from pathlib import Path
 
 import numpy as np
 
+from mamba_ekf.esekf import NoiseParams
 from mamba_ekf.evaluation.metrics import MetricParams, compute_metrics
 from mamba_ekf.evaluation.replay import replay
 from mamba_ekf.experiments.config import (Experiment, load_experiment, method_models,
@@ -32,7 +34,7 @@ from mamba_ekf.experiments.config import (Experiment, load_experiment, method_mo
 from mamba_ekf.localizer import LocalizerParams
 from mamba_ekf.recording import Recording
 
-STAGES = ('train', 'tune', 'eval', 'latency', 'analyze')
+STAGES = ('train', 'baseline', 'tune', 'eval', 'latency', 'analyze')
 WORKER_MEMORY_GB = 1.5      # conservative peak RSS of one evaluation worker
 RESERVED_MEMORY_GB = 4.0    # left for the desktop, browser and main process
 MAX_AUTO_JOBS = 6
@@ -78,10 +80,31 @@ def episodes(exp: Experiment, tune: bool = False) -> list[dict]:
                 out.append({'id': f'{stem}|{sname}|{seed}', 'path': path, 'recording': stem,
                             'scenario': sname, 'scenario_spec': scenario,
                             'injection_seed': seed})
-    for path in ([] if tune else exp.eval_disturbed):
+    return out + ([] if tune else _disturbed_episodes(exp))
+
+
+def _disturbed_episodes(exp: Experiment) -> list[dict]:
+    out = []
+    for path in exp.eval_disturbed:
         stem = Path(path).stem
         out.append({'id': f'{stem}|recorded|-', 'path': path, 'recording': stem,
                     'scenario': 'recorded', 'injection_seed': None})
+    return out
+
+
+def sweep_episodes(exp: Experiment, names) -> list[dict]:
+    """Episodes of the given severity sweeps (clean eval recordings x value x seed)."""
+    out = []
+    for name in names:
+        sw = exp.sweeps[name]
+        for path in exp.eval_data:
+            stem = Path(path).stem
+            for value, spec in sw['specs'].items():
+                for seed in sw['injection_seeds']:
+                    out.append({'id': f'{stem}|{spec["name"]}|{seed}', 'path': path,
+                                'recording': stem, 'scenario': spec['name'],
+                                'scenario_spec': spec, 'injection_seed': seed,
+                                'sweep': name, 'sweep_value': value})
     return out
 
 
@@ -117,8 +140,30 @@ def stage_train(exp: Experiment, out: Path, studies, log=print):
                                 'config': exp.models[name]}
             index_path.parent.mkdir(parents=True, exist_ok=True)
             index_path.write_text(json.dumps(index, indent=2))
-            log(f'[train] {name} seed {seed}: val mse {summary["val_mse"]:.4f}, '
+            log(f'[train] {name} seed {seed}: val mse {summary["val_mse"]:.4f} '
+                f'(linear {summary["linear_val_mse"]:.4f}, skill {summary["skill"]:+.2f}), '
                 f'{summary["params"]} params, {summary["train_seconds"]:.0f}s')
+
+
+def stage_baseline(exp: Experiment, out: Path, studies, log=print):
+    """Score every trained model against linear predictors that also see past samples."""
+    from mamba_ekf.training.train import history_baseline
+    path = out / 'models' / 'history_baseline.json'
+    table = json.loads(path.read_text()) if path.exists() else {}
+    fits: dict = {}
+    for name in sorted({m for n in exp.study_methods(studies)
+                        for m in method_models(exp.methods[n])}):
+        for seed in exp.train_seeds:
+            ckpt = model_path(out, exp, name, seed)
+            if ckpt.name in table:
+                continue
+            if not ckpt.exists():
+                raise SystemExit(f'missing checkpoint (run the train stage): {ckpt}')
+            r = history_baseline(str(ckpt), exp.train_data, device=exp.device, cache=fits)
+            table[ckpt.name] = r
+            path.write_text(json.dumps(table, indent=2))
+            log(f'[baseline] {name} seed {seed}: net {r["net"]:.4f}, linear '
+                + ', '.join(f'{k} lags {v:.4f}' for k, v in r['linear'].items()))
 
 
 # ---------------------------------------------------------------------- methods
@@ -168,8 +213,10 @@ def build_adapter(spec: dict, model_paths: dict[str, str], cache=None):
 
 
 def flatten_metrics(m) -> tuple[dict, list[dict]]:
+    """Scalar metrics and per-event metrics; the detection curve is in ``m.roc``."""
     d = asdict(m)
     events = d.pop('events')
+    d.pop('roc', None)
     rec = [e['recovery_time'] for e in events]
     det = [e['detection_latency'] for e in events]
 
@@ -239,21 +286,42 @@ def precompute_predictions(work: dict, out: Path, device: str, search_dirs, log=
         torch.cuda.empty_cache()
 
 
+def method_noise(spec: dict) -> NoiseParams:
+    """Nominal filter noise of a method: defaults, times noise_scale, then overrides."""
+    base = NoiseParams()
+    scale = float(spec.get('noise_scale', 1.0))
+    values = {f: getattr(base, f) * scale for f in NoiseParams.__dataclass_fields__}
+    values.update(spec.get('noise') or {})
+    return NoiseParams(**values)
+
+
 def run_episode(ep: dict, jobs: list[dict], metric_params: dict, init_from_gt: bool,
                 search_dirs, prediction_root=None) -> list[dict]:
     """Run several (method, seed) jobs on one episode; returns result records."""
+    from mamba_ekf.experiments.estimators import EpisodeSkipped, run_estimator
     rec = load_episode(ep, search_dirs)
     results = []
     for job in jobs:
         start = time.perf_counter()
+        spec = job['spec']
         try:
-            cache = (prediction_root, ep['id']) if prediction_root else None
-            adapter = build_adapter(job['spec'], job['model_paths'], cache)
-            params = LocalizerParams(**job['spec'].get('localizer', {}))
-            res = replay(rec, adapter, params=params, init_from_gt=init_from_gt)
-            run, events = flatten_metrics(compute_metrics(rec, res, MetricParams(**metric_params)))
+            if spec['type'] == 'estimator':
+                res = run_estimator(spec, rec, ep, init_from_gt,
+                                    root=search_dirs[0] if search_dirs else '.')
+            else:
+                cache = (prediction_root, ep['id']) if prediction_root else None
+                adapter = build_adapter(spec, job['model_paths'], cache)
+                params = LocalizerParams(**spec.get('localizer', {}))
+                res = replay(rec, adapter, noise=method_noise(spec), params=params,
+                             init_from_gt=init_from_gt)
+            mp = MetricParams(**{**metric_params, **(spec.get('metrics') or {})})
+            metrics = compute_metrics(rec, res, mp)
+            run, events = flatten_metrics(metrics)
             results.append({**job['meta'], 'status': 'ok', 'metrics': run, 'events': events,
-                            'seconds': time.perf_counter() - start})
+                            'roc': metrics.roc, 'seconds': time.perf_counter() - start})
+        except EpisodeSkipped as e:
+            results.append({**job['meta'], 'status': 'skipped', 'error': str(e),
+                            'seconds': 0.0})
         except Exception:
             results.append({**job['meta'], 'status': 'error',
                             'error': traceback.format_exc(), 'seconds': 0.0})
@@ -295,13 +363,16 @@ def _execute(work: dict, total: int, exp: Experiment, out: Path, store: Path, n_
 
     args = (asdict(exp.metric_params), exp.init_from_gt, [str(exp.root)],
             str(out / 'predictions'))
-    done = errors = 0
+    done = errors = skipped = 0
     start = time.perf_counter()
 
     def handle(results):
-        nonlocal done, errors
+        nonlocal done, errors, skipped
         for r in results:
             done += 1
+            if r['status'] == 'skipped':
+                skipped += 1
+                continue
             if r['status'] != 'ok':
                 errors += 1
                 log(f'[{tag}] ERROR {r["key"]}\n{r["error"]}')
@@ -325,6 +396,8 @@ def _execute(work: dict, total: int, exp: Experiment, out: Path, store: Path, n_
                        for ep, jobs in work.values()]
             for f in as_completed(futures):
                 handle(f.result())
+    if skipped:
+        log(f'[{tag}] {skipped} runs skipped (estimator has no result for the episode)')
     if errors:
         raise SystemExit(f'{errors} runs failed (see log); successful runs were cached')
 
@@ -334,18 +407,21 @@ def stage_eval(exp: Experiment, out: Path, studies, n_jobs: int, log=print):
     if not eps:
         raise SystemExit('no evaluation episodes: set data.eval or data.eval_disturbed')
     store = out / 'runs'
-    work, total, seen = {}, 0, set()
+    work, total = {}, 0
+    by_hash = {}                                  # identical definitions run once
     for name in exp.study_methods(studies):
         spec = exp.methods[name]
         if spec.get('tune') and name not in exp.tuned:
             raise SystemExit(f'method {name} has a tune grid but no tuning result: '
                              'run the tune stage first')
-        mhash = exp.method_hash(name)
-        if mhash in seen:                         # identical definitions run once
-            continue
-        seen.add(mhash)
+        sweeps = {sw for s in exp.studies.values() if name in s.methods
+                  and (studies is None or s.name in studies) for sw in s.sweeps}
+        entry = by_hash.setdefault(exp.method_hash(name), (spec, set()))
+        entry[1].update(sweeps)
+    for mhash, (spec, sweeps) in by_hash.items():
+        method_eps = eps + sweep_episodes(exp, sorted(sweeps))
         for seed in (exp.train_seeds if method_models(spec) else [None]):
-            total += _add_jobs(work, store, eps, spec, mhash, seed,
+            total += _add_jobs(work, store, method_eps, spec, mhash, seed,
                                _model_paths(exp, out, spec, seed))
     _execute(work, total, exp, out, store, n_jobs, 'eval', log)
 
@@ -509,6 +585,8 @@ def main():
 
     if 'train' in args.stages:
         stage_train(exp, out, args.studies)
+    if 'baseline' in args.stages:
+        stage_baseline(exp, out, args.studies)
     jobs = args.jobs or safe_jobs()
     mem = available_memory_gb()
     if ({'tune', 'eval'} & set(args.stages) and mem is not None

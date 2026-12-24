@@ -11,6 +11,7 @@
 # Writes worlds/<split>/, bags/<split>/run_<seed> and data/<split>/run_<seed>.npz. Seeds
 # must not overlap between splits (each seed is a different terrain). Set
 # SCENARIO=<name> to also inject a scenario online (recorded under /disturbed).
+# Set DRIVE_PROFILE=aggressive for the manoeuvre stress test (default: nominal).
 # Runs are sequential: one simulator at a time. For parallel collection start several
 # copies on disjoint seeds, each with its own ROS_DOMAIN_ID and GZ_PARTITION.
 # ROS 2 and Gazebo traffic stays on loopback (a network change mid-run loses messages);
@@ -35,6 +36,7 @@ for (( seed = first; seed < first + count; seed++ )); do
   extra=(); prefix=()
   if [[ -n "${SCENARIO:-}" ]]; then extra=(scenario:="$SCENARIO"); prefix=(--prefix /disturbed); fi
   ros2 launch mamba_ekf collect.launch.py world:="$PWD/$worlds/terrain_$seed.sdf" \
-      seed:="$seed" duration:="$duration" bag_out:="$bag" "${extra[@]}"
+      seed:="$seed" duration:="$duration" bag_out:="$bag" \
+      drive_profile:="${DRIVE_PROFILE:-nominal}" base:="${BASE:-ideal}" "${extra[@]}"
   ros2 run mamba_ekf bag_to_npz "$bag" -o "$data" --world "$worlds/terrain_$seed.json" "${prefix[@]}"
 done

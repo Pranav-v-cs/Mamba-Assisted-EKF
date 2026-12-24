@@ -10,7 +10,7 @@ import rclpy
 from geometry_msgs.msg import PoseStamped, Twist
 from rclpy.node import Node
 
-from mamba_ekf.driving import DriveParams, RandomDriver
+from mamba_ekf.driving import DriveParams, RandomDriver, profile_params
 from mamba_ekf.world import arena_half_size, load_world
 
 
@@ -25,10 +25,12 @@ class DriveNode(Node):
             ('seed', 0),
             ('duration', 0.0),             # s of sim time; 0 = forever
             ('world_json', ''),            # sets the arena size
+            ('profile', 'nominal'),        # driving.PROFILES; overrides the params below
             *[(name, getattr(DriveParams, name)) for name in DriveParams.__dataclass_fields__],
         ])
         self.params = {param.name: param.value for param in p}
         drive = DriveParams(**{k: self.params[k] for k in DriveParams.__dataclass_fields__})
+        drive = profile_params(self.params['profile'], drive)
         if self.params['world_json']:
             drive.arena_half = arena_half_size(load_world(self.params['world_json']))
         self.driver = RandomDriver(drive, seed=self.params['seed'])

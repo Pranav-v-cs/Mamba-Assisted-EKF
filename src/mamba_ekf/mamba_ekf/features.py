@@ -4,17 +4,90 @@ Both sides sample the latest value of each signal (zero-order hold) on a fixed
 time grid, so the model sees identical inputs online and offline.
 """
 
+from dataclasses import dataclass
+
 import numpy as np
 
+
 FEATURES = ('cmd_v', 'cmd_w', 'imu_ax', 'imu_wz', 'wheel_v', 'wheel_w')
+
+# Legacy layout (task 'autoregressive'): every channel predicted one step ahead from
+# the history of all channels. Checkpoints without a 'task' entry use it.
 TARGETS = ('imu_ax', 'imu_wz', 'wheel_v', 'wheel_w')
 TARGET_IDX = [FEATURES.index(t) for t in TARGETS]
 
-# Which predicted channels feed which noise scale in the ESEKF.
+# Which predicted channels feed which noise scale in the ESEKF (legacy layout).
 GROUPS = {
     'q_scale': [TARGETS.index('imu_ax'), TARGETS.index('imu_wz')],
     'r_wheel_scale': [TARGETS.index('wheel_v'), TARGETS.index('wheel_w')],
 }
+
+# Noise scale fed by each sensor's channels.
+SENSOR_GROUP = {'imu': 'q_scale', 'wheel': 'r_wheel_scale'}
+
+
+@dataclass(frozen=True)
+class Head:
+    """One sub-network: predicts ``targets`` from the history of ``inputs`` only."""
+    targets: tuple[str, ...]
+    inputs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Task:
+    """What the dynamics model predicts.
+
+    ``horizon`` 1: the output at row t predicts the targets at row t + 1 from rows <= t.
+    ``horizon`` 0: the output at row t predicts the targets at row t from rows <= t;
+    only meaningful when a head never sees its own targets.
+    """
+    name: str
+    heads: tuple[Head, ...]
+    horizon: int
+
+    @property
+    def targets(self) -> tuple[str, ...]:
+        return tuple(t for h in self.heads for t in h.targets)
+
+    @property
+    def target_idx(self) -> list[int]:
+        return [FEATURES.index(t) for t in self.targets]
+
+    @property
+    def groups(self) -> dict[str, list[int]]:
+        out: dict[str, list[int]] = {}
+        for i, t in enumerate(self.targets):
+            out.setdefault(SENSOR_GROUP[t.split('_')[0]], []).append(i)
+        return out
+
+    def head_masks(self) -> list[list[float]]:
+        return [[float(f in h.inputs) for f in FEATURES] for h in self.heads]
+
+
+_CMD = ('cmd_v', 'cmd_w')
+TASKS = {
+    # Every channel one step ahead from all channels. At 20 Hz the wheel and gyro
+    # channels are nearly constant between samples, so copying the last value already
+    # predicts them; kept as the baseline/ablation for the consistency task.
+    'autoregressive': Task('autoregressive', (Head(TARGETS, FEATURES),), horizon=1),
+    # Cross-sensor consistency: what each sensor should read now, given the commands and
+    # the *other* sensor. Wheel speed/turn rate from commands + IMU; gyro turn rate from
+    # commands + wheels. No head sees its own sensor, so persistence is unavailable and a
+    # sustained slip or sensor fault leaves a sustained residual. imu_ax is input only:
+    # at 20 Hz it is dominated by vibration that no model can predict.
+    'consistency': Task('consistency', (
+        Head(('wheel_v', 'wheel_w'), _CMD + ('imu_ax', 'imu_wz')),
+        Head(('imu_wz',), _CMD + ('wheel_v', 'wheel_w')),
+    ), horizon=0),
+}
+
+
+def task_from_checkpoint(ckpt: dict) -> Task:
+    """The task a checkpoint was trained on (legacy checkpoints: autoregressive)."""
+    name = ckpt.get('task', 'autoregressive')
+    if name not in TASKS:
+        raise ValueError(f'checkpoint trained on unknown task {name!r}')
+    return TASKS[name]
 
 
 def zoh_resample(series: dict[str, tuple[np.ndarray, np.ndarray]],

@@ -24,7 +24,7 @@ import numpy as np
 
 from mamba_ekf.disturbances import EVENT_TYPES
 from mamba_ekf.evaluation.replay import Adapter
-from mamba_ekf.features import GROUPS, TARGET_IDX
+from mamba_ekf.features import GROUPS
 from mamba_ekf.monitor import MambaMonitor, MonitorParams
 
 SENSOR_SCALE = {'wheel': 'r_wheel_scale', 'gps': 'r_gps_scale', 'imu': 'q_scale'}
@@ -173,8 +173,10 @@ class LearnedAdapter(Adapter):
         unknown = set(groups or []) - set(GROUPS)
         if unknown:
             raise ValueError(f'unknown adaptation groups {sorted(unknown)}')
-        enabled = GROUPS if groups is None else {g: GROUPS[g] for g in groups}
-        self.monitor = MambaMonitor(model_path, params, device=device, groups=enabled)
+        self.monitor = MambaMonitor(model_path, params, device=device)
+        if groups is not None:          # the model's task decides which channels feed each
+            self.monitor.groups = {g: idx for g, idx in self.monitor.groups.items()
+                                   if g in groups}
         self.rate_hz = self.monitor.rate_hz or self.rate_hz
         self.cache_file = None
 
@@ -183,11 +185,11 @@ class LearnedAdapter(Adapter):
         self.predicted = None
         if self.cache_file is not None and self.cache_file.exists():
             cached = np.load(self.cache_file)
-            if cached.shape == (len(features), len(TARGET_IDX)):
+            if cached.shape == (len(features), len(self.monitor.targets)):
                 self.predicted = cached
         if self.predicted is None:
             self.predicted = self.monitor.predict_sequence(features)
-        self.observed = features[:, TARGET_IDX]
+        self.observed = features[:, self.monitor.target_idx_np]
         self.detector = self.monitor.make_detector()
 
     def on_tick(self, i, t):

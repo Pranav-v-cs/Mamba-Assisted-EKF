@@ -32,12 +32,17 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from mamba_ekf.experiments.config import method_models
+from mamba_ekf.experiments.config import SWEEP_SEP, method_models
 
-# metric -> (label, better, scale for display)
+# metric -> (label, better, scale for display); better=None for metrics with a target
+# value instead of a direction (NEES ~2, coverage ~95%): summarised, never tested
 METRICS = {
     'rmse_pos': ('Pos. RMSE [m]', 'min', 1.0),
     'rmse_yaw_deg': ('Yaw RMSE [deg]', 'min', 1.0),
+    'rmse_speed': ('Speed RMSE [m/s]', 'min', 1.0),
+    'mae_pos': ('Pos. MAE [m]', 'min', 1.0),
+    'drift_pct': ('Final drift [% of distance]', 'min', 1.0),
+    'outage_drift_per_m': ('Outage drift [m/m]', 'min', 1.0),
     'max_pos': ('Max error [m]', 'min', 1.0),
     'event_rmse': ('RMSE during dist. [m]', 'min', 1.0),
     'event_peak': ('Peak error [m]', 'min', 1.0),
@@ -46,10 +51,15 @@ METRICS = {
     'detection_latency': ('Detection [s]', 'min', 1.0),
     'detected_frac': ('Detected [%]', 'max', 100.0),
     'false_alarm_rate': ('False alarms [%]', 'min', 100.0),
+    'auroc': ('AUROC', 'max', 1.0),
+    'nees_pos': ('Pos. NEES (2 = consistent)', None, 1.0),
+    'nees_cov95': ('95% bound coverage [%]', None, 100.0),
 }
 PRIMARY = 'rmse_pos'
 OVERVIEW = ['rmse_pos', 'rmse_yaw_deg', 'max_pos', 'event_peak', 'recovery_time',
             'recovered_frac', 'detection_latency', 'false_alarm_rate']
+CONSISTENCY = ['nees_pos', 'nees_cov95', 'auroc', 'mae_pos', 'rmse_speed', 'drift_pct',
+               'outage_drift_per_m']
 EVENT_METRICS = {'rmse_during': ('RMSE [m]', 'min'), 'peak_error': ('Peak [m]', 'min'),
                  'recovery_time': ('Recovery [s]', 'min'),
                  'detection_latency': ('Detection [s]', 'min')}
@@ -66,7 +76,7 @@ def load_runs(exp, out: Path, studies=None) -> tuple[pd.DataFrame, pd.DataFrame]
     by_hash = {}
     for name in exp.study_methods(studies):
         by_hash.setdefault(exp.method_hash(name), []).append(name)
-    rows, events = [], []
+    rows, events, roc_rows = [], [], []
     for path in sorted((out / 'runs').glob('*.json')):
         r = json.loads(path.read_text())
         for name in by_hash.get(r['method_hash'], []):
@@ -75,12 +85,18 @@ def load_runs(exp, out: Path, studies=None) -> tuple[pd.DataFrame, pd.DataFrame]
                                          'injection_seed')}}
             rows.append({**meta, **r['metrics']})
             events += [{**meta, **e} for e in r['events']]
+            roc = r.get('roc') or {}
+            for i, tau in enumerate(roc.get('thresholds', [])):
+                roc_rows.append({**meta, 'threshold': tau, 'false_alarm': roc['false_alarm'][i],
+                                 'detected': roc['detected'][i], 'delay': roc['delay'][i]})
     runs = pd.DataFrame(rows)
     ev = pd.DataFrame(events)
     for df in (runs, ev):
         if len(df):
             df['train_seed'] = df['train_seed'].astype('object')
-    return runs.fillna(value=np.nan), ev.fillna(value=np.nan)
+    runs, ev = runs.fillna(value=np.nan), ev.fillna(value=np.nan)
+    runs.attrs['roc'] = roc_rows      # detection curves, one row per run and threshold
+    return runs, ev
 
 
 # ---------------------------------------------------------------- statistics
@@ -175,7 +191,7 @@ def paired_tests(ep: pd.DataFrame, study, scenarios, ap) -> pd.DataFrame:
     for scen, mask in scenario_masks(scenarios).items():
         ref = unit_values(ep, study.reference, mask, ap.unit)
         for metric, (_, better, _) in METRICS.items():
-            if metric not in ref:
+            if metric not in ref or better is None:
                 continue
             block = []
             for method in study.methods:
@@ -262,7 +278,7 @@ def _cell_table(summary, tests, study, columns, metric_of, scen_of, extra_cols=N
         metric, scen = metric_of(col), scen_of(col)
         better = METRICS[metric][1]
         sub = summary[(summary.metric == metric) & (summary.scenario == scen)]
-        if len(sub) and sub['mean'].notna().any():
+        if better is not None and len(sub) and sub['mean'].notna().any():
             best[col] = (sub.loc[sub['mean'].idxmin() if better == 'min'
                                  else sub['mean'].idxmax(), 'method'])
     for method in study.methods:
@@ -379,6 +395,22 @@ def write_tables(summary, tests, events, study, scenarios, latency, out: Path, a
     md += [f'### All metrics ({overall_scen})\n',
            _render(cells, study, labels, header, cap, 'md')]
 
+    # 2b) consistency and detection quality (no bolding for target-valued metrics)
+    metrics = [m for m in CONSISTENCY if (summary.metric == m).any()
+               and summary[summary.metric == m]['mean'].notna().any()]
+    if metrics:
+        header = [METRICS[m][0] for m in metrics]
+        cells = _cell_table(summary, tests, study, metrics, lambda c: c,
+                            lambda c: overall_scen)
+        cap = (f'Filter consistency and detection quality over {scen_text}. A consistent '
+               'filter has a mean position NEES of 2 and keeps the error inside its 95% '
+               'bound 95% of the time; AUROC rates the anomaly score against the '
+               'disturbance labels (0.5 = chance).' + ref_note)
+        (out / f'{study.name}_consistency.tex').write_text(
+            _render(cells, study, labels, header, cap, 'tex', tag='consistency'))
+        md += [f'### Consistency and detection ({overall_scen})\n',
+               _render(cells, study, labels, header, cap, 'md')]
+
     # 3) per disturbance type
     if len(events):
         types = sorted(events.event.unique())
@@ -401,6 +433,117 @@ def write_tables(summary, tests, events, study, scenarios, latency, out: Path, a
             md += [f'### {EVENT_METRICS[metric][0]} per disturbance type\n',
                    _render(lines_cells, study, labels, header, cap, 'md')]
     return '\n'.join(md)
+
+
+def detection_curves(roc_rows: list[dict], study, unit: str) -> pd.DataFrame:
+    """Mean false-alarm rate, detected fraction and delay per method and threshold.
+
+    Averaged over training seeds and episodes per unit first (as for every other
+    metric), then over units; disturbed scenarios only (clean runs have no events).
+    """
+    if not roc_rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(roc_rows)
+    df = df[df.method.isin(study.methods) & (df.scenario != 'clean')]
+    if not len(df):
+        return pd.DataFrame()
+    u = 'recording' if unit == 'recording' else 'episode'
+    per_unit = (df.groupby(['method', 'label', u, 'threshold'])
+                [['false_alarm', 'detected', 'delay']].mean().reset_index())
+    out = (per_unit.groupby(['method', 'label', 'threshold'])
+           [['false_alarm', 'detected', 'delay']].mean().reset_index())
+    out['n'] = per_unit.groupby(['method', 'label', 'threshold']).size().values
+    out.insert(0, 'study', study.name)
+    return out
+
+
+def write_detection_figure(curves: pd.DataFrame, study, out: Path):
+    """Detected fraction and delay against false-alarm rate (threshold swept)."""
+    if not len(curves):
+        return
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(9, 3.4))
+    for method in study.methods:
+        c = curves[curves.method == method].sort_values('threshold')
+        if not len(c) or c.false_alarm.isna().all():
+            continue
+        kw = {'marker': 'o', 'ms': 3, 'label': c.label.iloc[0]}
+        if method == study.reference:
+            kw.update(lw=2.2, color='black')
+        a1.plot(100 * c.false_alarm, 100 * c.detected, **kw)
+        a2.plot(100 * c.false_alarm, c.delay, **kw)
+    for ax in (a1, a2):
+        ax.set_xscale('symlog', linthresh=0.1)
+        ax.set_xlabel('False alarms [% of nominal time]')
+        ax.grid(alpha=0.3)
+    a1.set_ylabel('Disturbances detected [%]')
+    a2.set_ylabel('Detection delay [s]')
+    a1.legend(fontsize=7)
+    fig.suptitle(f'{study.name}: detection vs false alarms (threshold swept)', fontsize=9)
+    fig.tight_layout()
+    for ext in ('pdf', 'png'):
+        fig.savefig(out / f'{study.name}_detection.{ext}', dpi=150)
+    plt.close(fig)
+
+
+SWEEP_METRICS = ('rmse_pos', 'event_rmse', 'event_peak')
+
+
+def sweep_summary(ep: pd.DataFrame, study, sweeps: dict, ap) -> pd.DataFrame:
+    """Per method and severity value: mean and 95% bootstrap CI over units."""
+    rng = np.random.default_rng(0)
+    rows = []
+    for sw in study.sweeps:
+        info = sweeps[sw]
+        for method in study.methods:
+            for value, spec in info['specs'].items():
+                mask = lambda df, n=spec['name']: df.scenario == n          # noqa: E731
+                sub = ep[(ep.method == method) & mask(ep)]
+                if not len(sub):
+                    continue
+                units = unit_values(ep, method, mask, ap.unit)
+                for metric in SWEEP_METRICS:
+                    if metric not in units:
+                        continue
+                    x = units[metric].to_numpy(dtype=float)
+                    lo, hi = bootstrap_ci(x, rng, n=ap.bootstrap)
+                    rows.append({'study': study.name, 'sweep': sw, 'param': info['param'],
+                                 'value': value, 'method': method, 'label': sub.label.iloc[0],
+                                 'metric': metric, 'mean': float(np.nanmean(x)),
+                                 'ci_lo': lo, 'ci_hi': hi, 'n': int(np.isfinite(x).sum())})
+    return pd.DataFrame(rows)
+
+
+def write_sweep_figures(sw_sum: pd.DataFrame, study, out: Path, metric='event_rmse'):
+    if not len(sw_sum):
+        return
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    names = list(dict.fromkeys(sw_sum.sweep))
+    fig, axes = plt.subplots(1, len(names), figsize=(4.2 * len(names), 3.4), squeeze=False)
+    for ax, sw in zip(axes[0], names):
+        d = sw_sum[(sw_sum.sweep == sw) & (sw_sum.metric == metric)]
+        for method in study.methods:
+            c = d[d.method == method].sort_values('value')
+            if not len(c):
+                continue
+            kw = {'marker': 'o', 'ms': 3, 'label': c.label.iloc[0]}
+            if method == study.reference:
+                kw.update(lw=2.2, color='black')
+            line, = ax.plot(c.value, c['mean'], **kw)
+            ax.fill_between(c.value, c.ci_lo, c.ci_hi, color=line.get_color(), alpha=0.12)
+        ax.set_xlabel(d.param.iloc[0] if len(d) else sw)
+        ax.set_ylabel(METRICS.get(metric, (metric,))[0] if metric in METRICS
+                      else 'RMSE during disturbance [m]')
+        ax.grid(alpha=0.3)
+    axes[0][0].legend(fontsize=7)
+    fig.tight_layout()
+    for ext in ('pdf', 'png'):
+        fig.savefig(out / f'{study.name}_severity.{ext}', dpi=150)
+    plt.close(fig)
 
 
 # -------------------------------------------------------------------- figures
@@ -489,6 +632,67 @@ def write_figures(summary, study, scenarios, latency, out: Path):
 
 
 # ----------------------------------------------------------------------- main
+def training_summary(exp, out: Path) -> pd.DataFrame:
+    """Per model (current config hash only): validation MSE of the network and of the
+    linear least-squares predictor on the same inputs, and skill = 1 - net / linear,
+    as mean and std over training seeds."""
+    path = out / 'models' / 'index.json'
+    if not path.exists():
+        return pd.DataFrame()
+    hist_path = out / 'models' / 'history_baseline.json'
+    hist = json.loads(hist_path.read_text()) if hist_path.exists() else {}
+
+    def history(key):
+        """Network and best linear-with-history MSE on the same full-window rows."""
+        if key not in hist:
+            return {'net_full': np.nan, 'linear_hist_mse': np.nan, 'skill_hist': np.nan}
+        net, lin = hist[key]['net'], min(hist[key]['linear'].values())
+        return {'net_full': net, 'linear_hist_mse': lin, 'skill_hist': 1.0 - net / lin}
+
+    rows = [{**history(k), 'model': v['model'], 'seed': v['seed'], 'val_mse': v['val_mse'],
+             'linear_val_mse': v.get('linear_val_mse', np.nan),
+             'skill': v.get('skill', np.nan), 'params': v['params'],
+             'task': v.get('config', {}).get('task', 'autoregressive')}
+            for k, v in json.loads(path.read_text()).items()
+            if v.get('model') in exp.models
+            and k.startswith(f'{v["model"]}_{exp.model_hash(v["model"])}_')]
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    return (df.groupby(['model', 'task', 'params'])
+              .agg(seeds=('seed', 'nunique'),
+                   val_mse=('val_mse', 'mean'), val_mse_std=('val_mse', 'std'),
+                   linear_val_mse=('linear_val_mse', 'mean'),
+                   skill=('skill', 'mean'), skill_std=('skill', 'std'),
+                   net_full=('net_full', 'mean'),
+                   linear_hist_mse=('linear_hist_mse', 'mean'),
+                   skill_hist=('skill_hist', 'mean'), skill_hist_std=('skill_hist', 'std'))
+              .reset_index().sort_values('val_mse'))
+
+
+def write_training_table(train: pd.DataFrame, out: Path) -> str:
+    """LaTeX table (tables/training.tex); returns the Markdown section for report.md."""
+    tex = [r'\begin{tabular}{llrrrrrr}', r'\toprule',
+           r'Model & Task & Params & Val.\ MSE & Linear & Skill '
+           r'& Linear, history & Skill, history \\', r'\midrule']
+    md = ['## Training: network vs linear predictor on the same inputs\n',
+          'Skill = 1 - network MSE / linear MSE (normalised units); > 0 means the network '
+          'learned more than a linear map of the current inputs. The history columns use the '
+          'best linear predictor that also sees past samples, scored with the network on '
+          'the rows that end a full window.\n',
+          '| Model | Task | Params | Val. MSE | Linear | Skill | Linear, history '
+          '| Skill, history |', '|---|---|---:|---:|---:|---:|---:|---:|']
+    for _, r_ in train.iterrows():
+        cells = [r_.model, r_.task, f'{r_.params:,}', _fmt(r_.val_mse, r_.val_mse_std, 4),
+                 f'{r_.linear_val_mse:.4f}', _fmt(r_.skill, r_.skill_std, 2),
+                 f'{r_.linear_hist_mse:.4f}', _fmt(r_.skill_hist, r_.skill_hist_std, 2)]
+        tex.append(' & '.join(_tex(str(c)) for c in cells) + r' \\')
+        md.append('| ' + ' | '.join(str(c) for c in cells) + ' |')
+    tex += [r'\bottomrule', r'\end{tabular}']
+    (out / 'training.tex').write_text('\n'.join(tex) + '\n')
+    return '\n'.join(md) + '\n'
+
+
 def analyze(exp, out: Path, studies=None, log=print):
     out = Path(out)
     runs, events = load_runs(exp, out, studies)
@@ -506,9 +710,14 @@ def analyze(exp, out: Path, studies=None, log=print):
                 if k == f'{v["model"]}_{exp.model_hash(v["model"])}' and v['model'] in exp.models}
 
     ep = episode_level(runs, METRICS)
-    scenarios = list(dict.fromkeys(runs.scenario))
-    summaries, tests_all, events_all = [], [], []
+    # severity-sweep scenarios ('<sweep>@<value>') are analysed separately below
+    scenarios = [s for s in dict.fromkeys(runs.scenario) if SWEEP_SEP not in str(s)]
+    summaries, tests_all, events_all, curves_all, sweeps_all = [], [], [], [], []
     report = [f'# Results: {exp.name}\n', _protocol_note(exp, runs)]
+    train = training_summary(exp, out)
+    if len(train):
+        train.to_csv(adir / 'training.csv', index=False)
+        report.append(write_training_table(train, adir / 'tables'))
     for study in exp.studies.values():
         if studies and study.name not in studies:
             continue
@@ -528,6 +737,16 @@ def analyze(exp, out: Path, studies=None, log=print):
         report.append(write_tables(summary, tests, ev, study, study_scen, latency,
                                    adir / 'tables', exp.analysis))
         write_figures(summary, study, study_scen, latency, adir / 'figures')
+        if study.sweeps:
+            sw_sum = sweep_summary(ep, study, exp.sweeps, exp.analysis)
+            write_sweep_figures(sw_sum, study, adir / 'figures')
+            sweeps_all.append(sw_sum)
+        curves = detection_curves(
+            [r for r in runs.attrs.get('roc', []) if SWEEP_SEP not in str(r['scenario'])],
+            study, exp.analysis.unit)
+        if len(curves):
+            write_detection_figure(curves, study, adir / 'figures')
+            curves_all.append(curves)
         summaries.append(summary)
         tests_all.append(tests)
         events_all.append(ev)
@@ -538,6 +757,10 @@ def analyze(exp, out: Path, studies=None, log=print):
     pd.concat(summaries).to_csv(adir / 'summary.csv', index=False)
     pd.concat(tests_all).to_csv(adir / 'significance.csv', index=False)
     pd.concat(events_all).to_csv(adir / 'events_summary.csv', index=False)
+    if curves_all:
+        pd.concat(curves_all).to_csv(adir / 'detection_curves.csv', index=False)
+    if sweeps_all:
+        pd.concat(sweeps_all).to_csv(adir / 'severity_sweeps.csv', index=False)
     (adir / 'report.md').write_text('\n'.join(report))
     log(f'[analyze] wrote {adir}/report.md, tables/, figures/, *.csv')
 
