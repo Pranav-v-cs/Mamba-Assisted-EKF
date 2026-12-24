@@ -130,8 +130,19 @@ def estimate_lag(t_in, x_in, t_out, y_out, max_lag=2.0, rate=50.0):
 
 
 # --------------------------------------------------------------- the frame
-def aligned_frame(rec: Recording, rate: float = 10.0, max_gap: float = 0.6) -> dict:
-    """Signals on a common grid at the wheel-odometry rate; NaN where unknown."""
+def labelled_mask(rec: Recording, t, margin: float = 1.0):
+    """True at grid times inside (or within ``margin`` s of) any labelled event."""
+    m = np.zeros(len(t), dtype=bool)
+    for _, start, end in rec.label_intervals():
+        m |= (t >= start - margin) & (t <= end + margin)
+    return m
+
+
+def aligned_frame(rec: Recording, rate: float = 10.0, max_gap: float = 0.6,
+                  exclude_labels: bool = False) -> dict:
+    """Signals on a common grid at the wheel-odometry rate; NaN where unknown.
+    With ``exclude_labels`` samples near labelled events count as neither moving nor
+    still, so calibration statistics only see fault-free driving."""
     if not len(rec.wheel_t) or not len(rec.imu_t):
         raise ValueError(f'{rec.name}: needs wheel and IMU streams')
     t0 = max(rec.wheel_t[0], rec.imu_t[0]) + 1.0 / rate
@@ -161,6 +172,11 @@ def aligned_frame(rec: Recording, rate: float = 10.0, max_gap: float = 0.6) -> d
         np.abs(f['wheel_v']) < 0.01)
     f['speed'] = np.where(has_gt, np.abs(f['v_true']), np.abs(f['wheel_v']))
     f['moving'] = ~f['still'] & ((f['speed'] > 0.1) | (np.abs(f['wheel_w']) > 0.05))
+    if exclude_labels:
+        bad = labelled_mask(rec, t)
+        f['still'] &= ~bad
+        f['moving'] &= ~bad
+        f['excluded_fraction'] = float(bad.mean())
     still = f['still']
     f['gyro_bias'] = float(np.mean(f['imu_wz'][still])) if still.sum() >= 10 else 0.0
     f['w_ref'] = f['imu_wz'] - f['gyro_bias']
@@ -301,19 +317,23 @@ def gps_stats(rec: Recording) -> dict | None:
             'horizontal_rms': _num(np.sqrt(np.mean(np.sum(err ** 2, axis=1))))}
 
 
-def recording_stats(rec: Recording, rate: float = 10.0, imu_rate: float = 100.0) -> dict:
-    f = aligned_frame(rec, rate)
+def recording_stats(rec: Recording, rate: float = 10.0, imu_rate: float = 100.0,
+                    exclude_labels: bool = False) -> dict:
+    f = aligned_frame(rec, rate, exclude_labels=exclude_labels)
     out = {'name': rec.name, **frame_stats(f), 'raw_imu': raw_stats(rec, f, imu_rate),
            'command': command_stats(rec), 'gps': gps_stats(rec)}
     types = sorted(set(rec.event_types().values()))
-    out['labels'] = {'events': len(rec.label_intervals()), 'types': types}
+    out['labels'] = {'events': len(rec.label_intervals()), 'types': types,
+                     'excluded_fraction': f.get('excluded_fraction', 0.0)}
     return out
 
 
-def pooled_stats(recs: list[Recording], rate: float = 10.0) -> dict:
+def pooled_stats(recs: list[Recording], rate: float = 10.0,
+                 exclude_labels: bool = False) -> dict:
     """Frame statistics over all recordings' samples together."""
-    frames = [aligned_frame(r, rate) for r in recs]
-    keys = [k for k, v in frames[0].items() if isinstance(v, np.ndarray)]
+    frames = [aligned_frame(r, rate, exclude_labels=exclude_labels) for r in recs]
+    keys = [k for k, v in frames[0].items() if isinstance(v, np.ndarray) and v.ndim == 1
+            and len(v) == len(frames[0]['t'])]
     pooled = {k: np.concatenate([fr[k] for fr in frames]) for k in keys}
     pooled['t'] = np.arange(len(pooled['t'])) / rate     # only spacing matters
     pooled['gyro_bias'] = float('nan')
@@ -329,11 +349,15 @@ def main(argv=None):
     ap.add_argument('--rate', type=float, default=10.0, help='analysis grid [Hz]')
     ap.add_argument('--imu-rate', type=float, default=100.0,
                     help='IMU resampling rate for spectra [Hz] (same for sim and real)')
+    ap.add_argument('--exclude-labels', action='store_true',
+                    help='leave out samples within 1 s of labelled events (calibrate '
+                         'on fault-free driving only)')
     args = ap.parse_args(argv)
     recs = [Recording.load(p) for p in args.recordings]
-    result = {'recordings': {r.name: recording_stats(r, args.rate, args.imu_rate) for r in recs}}
+    result = {'recordings': {r.name: recording_stats(r, args.rate, args.imu_rate,
+                                                     args.exclude_labels) for r in recs}}
     if len(recs) > 1:
-        result['pooled'] = pooled_stats(recs, args.rate)
+        result['pooled'] = pooled_stats(recs, args.rate, args.exclude_labels)
     text = json.dumps(result, indent=2)
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
