@@ -219,7 +219,7 @@ def test_rosario_profile_drives_rows_and_reversing_headland_turns():
         poses.append(pose)
     cmds, poses = np.array(cmds), np.array(poses)
     assert (cmds[:, 0] < -0.2).any()                  # reverses in headland turns
-    assert cmds[:, 0].max() <= p.row_speed_max + 1e-9
+    assert cmds[:, 0].max() <= p.row_speed_max + 3 * p.row_speed_wander + 1e-9   # + throttle wander
     moving = np.abs(cmds[:, 0]) > 0.3
     curvature = np.abs(cmds[moving, 1] / cmds[moving, 0])
     assert np.percentile(curvature, 99) <= math.tan(19 * DEG) / 1.6 * 1.05    # Ackermann-feasible

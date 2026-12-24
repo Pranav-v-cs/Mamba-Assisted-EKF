@@ -40,7 +40,7 @@ class RosarioDriver(Node):
 
         self.lock = threading.Lock()
         self.commander = AckermannCommander(self.params)
-        self.odom = RosarioOdometry(self.params)
+        self.odom = RosarioOdometry(self.params, seed)
         self.pub_odom = self.create_publisher(Odometry, 'odom', 10)
         self.create_subscription(Twist, 'cmd_vel', self.on_cmd, 10)
 

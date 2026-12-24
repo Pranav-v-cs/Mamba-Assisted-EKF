@@ -13,7 +13,10 @@
 # SCENARIO=<name> to also inject a scenario online (recorded under /disturbed).
 # Set DRIVE_PROFILE=aggressive for the manoeuvre stress test (default: nominal).
 # BASE=ideal|motor|rosario picks the robot base (default ideal); the Rosario-dataset
-# robot goes with DRIVE_PROFILE=rosario (crop rows and reversing headland turns).
+# robot goes with DRIVE_PROFILE=rosario (crop rows and headland turns; pass
+# `-- --size 150 --amplitude 1` so the ~100 m rows fit on near-flat ground like the
+# Rosario soybean field; the default 4 m hills stall it), and its IMU is converted like the Rosario
+# dataset's (bag_to_npz --imu-model rosario: no orientation, field vibration added).
 # Runs are sequential: one simulator at a time. For parallel collection start several
 # copies on disjoint seeds, each with its own ROS_DOMAIN_ID and GZ_PARTITION.
 # ROS 2 and Gazebo traffic stays on loopback (a network change mid-run loses messages);
@@ -30,6 +33,14 @@ gen_args=("$@")
 worlds="worlds/$split"; bags="bags/$split"; data="data/$split"
 mkdir -p "$worlds" "$bags" "$data"
 
+# A simulator left over from an aborted run would serve its old world to this run's
+# nodes (same partition): refuse instead of silently recording the wrong world.
+stray=$(pgrep -f "gz sim -s" || true)
+if [[ -n "$stray" && -z "${GZ_PARTITION:-}" ]]; then
+  echo "a Gazebo server is already running (pid $stray); stop it or set GZ_PARTITION" >&2
+  exit 1
+fi
+
 for (( seed = first; seed < first + count; seed++ )); do
   bag="$bags/run_$seed"
   if [[ -f "$data/run_$seed.npz" ]]; then echo "skip seed $seed (exists)"; continue; fi
@@ -40,5 +51,6 @@ for (( seed = first; seed < first + count; seed++ )); do
   ros2 launch mamba_ekf collect.launch.py world:="$PWD/$worlds/terrain_$seed.sdf" \
       seed:="$seed" duration:="$duration" bag_out:="$bag" \
       drive_profile:="${DRIVE_PROFILE:-nominal}" base:="${BASE:-ideal}" "${extra[@]}"
-  ros2 run mamba_ekf bag_to_npz "$bag" -o "$data" --world "$worlds/terrain_$seed.json" "${prefix[@]}"
+  imu=(); [[ "${BASE:-ideal}" == rosario ]] && imu=(--imu-model rosario)
+  ros2 run mamba_ekf bag_to_npz "$bag" -o "$data" --world "$worlds/terrain_$seed.json" "${prefix[@]}" "${imu[@]}"
 done

@@ -7,8 +7,10 @@ Near the edge of the terrain it turns back towards the centre.
 
 Profile ``rosario`` (``mode='rows'``) drives like the Rosario dataset instead: straight
 passes along crop rows at a steady speed with small operator corrections, and at each
-headland a 180 deg K-turn within the Ackermann turning radius (forward arc, stop,
-short reverse arc, stop, forward arc), shifting over to the next pass.
+headland a 180 deg turn onto the next pass: mostly one wide forward U-turn arc, and
+with probability ``p_kturn`` a K-turn within the Ackermann turning radius (forward arc,
+stop, short reverse arc, stop, forward arc). Calibrated against Rosario v1 (sequences
+02 and 04): speed median 1.14 m/s, reversing < 1% of the time.
 """
 
 from dataclasses import dataclass, replace
@@ -38,7 +40,12 @@ class DriveParams:
     row_speed_min: float = 1.0      # m/s (rows): speed along a pass (Rosario v1
     row_speed_max: float = 1.7      # odometry: 1.0-1.7 m/s in the furrows)
     row_wander: float = 0.03        # rad/s (rows): operator steering corrections
-    turn_radius: float = 5.0        # m (rows): headland arc radius (Ackermann >= 4.7 m)
+    row_speed_wander: float = 0.0   # m/s (rows): operator throttle wander (std)
+    row_speed_tau: float = 1.0      # s (rows): its correlation time
+    turn_radius: float = 5.0        # m (rows): K-turn arc radius (Ackermann >= 4.7 m)
+    p_kturn: float = 1.0            # (rows): chance a headland turn is a K-turn
+    uturn_radius_min: float = 5.0   # m (rows): radius of a forward U-turn
+    uturn_radius_max: float = 8.0
     turn_speed: float = 0.6         # m/s (rows): forward speed in the headland
     reverse_speed: float = 0.4      # m/s (rows): reversing speed in the headland
     curvature_max: float = 0.21     # 1/m (rows): |w| <= curvature_max * |v| (Ackermann:
@@ -55,7 +62,16 @@ PROFILES = {
                    'segment_min': 1.0, 'segment_max': 3.0, 'p_stop': 0.15, 'p_spin': 0.15},
     # Rosario dataset style: rows and headland K-turns, gentle ramps (the real robot
     # drove the furrows at 1.0-1.7 m/s with steering within about +-12 deg).
-    'rosario': {'mode': 'rows', 'accel_max': 0.5, 'alpha_max': 0.5, 'w_max': 0.35},
+    # Speeds, row lengths and the share of K-turns calibrated on Rosario v1 sequences
+    # 02+04 (fault-free stretches): speed p5/p50/p95 0.62/1.14/1.40 m/s, reversing
+    # 0.5% of the time, ~100 m passes. Use with terrain of >= 150 m (generate_world
+    # --size 150 --amplitude 1: near-flat, like the Rosario field) so the passes fit.
+    'rosario': {'mode': 'rows', 'accel_max': 0.6, 'alpha_max': 0.5, 'w_max': 0.35,
+                'row_speed_min': 1.0, 'row_speed_max': 1.4, 'row_length_min': 50.0,
+                'row_length_max': 110.0, 'p_kturn': 0.25, 'turn_speed': 0.7,
+                # real speed wobbles +-0.1 m/s^2 over 1 s (radio throttle); turn rate
+                # median 0.022 rad/s along the rows
+                'row_speed_wander': 0.08, 'row_wander': 0.02},
 }
 
 
@@ -83,6 +99,7 @@ class RandomDriver:
         self.shift = 1.0                # side the next pass lies on
         self.row_v = self.row_len = self.row_start = 0.0
         self.wander = 0.0
+        self.speed_wander = 0.0
         self.seg_ref = None
 
     def _draw(self, t):
@@ -131,9 +148,15 @@ class RandomDriver:
         p, r = self.p, self.rng
         x, y, _ = pose
         lateral = -np.sin(self.psi0) * x + np.cos(self.psi0) * y
-        if p.arena_half > 0 and self.shift * lateral > p.arena_half - p.margin - p.turn_radius:
+        if p.arena_half > 0 and self.shift * lateral > p.arena_half - p.margin - 2 * max(p.turn_radius, p.uturn_radius_max):
             self.shift = -self.shift
         turn = self.shift * self.row_sign            # +1 = turn left
+        self.seg_ref = None
+        if r.random() >= p.p_kturn:                  # one wide forward U-turn
+            radius = r.uniform(p.uturn_radius_min, p.uturn_radius_max)
+            self.phase = [('arc', p.turn_speed, turn * p.turn_speed / radius, np.pi)]
+            self.row_sign = -self.row_sign
+            return
         a1 = np.radians(r.uniform(95.0, 130.0))
         a2 = np.radians(r.uniform(25.0, 60.0))
         a3 = max(np.pi - a1 - a2, 0.0)
@@ -160,14 +183,21 @@ class RandomDriver:
                 heading = self.psi0 + (0.0 if self.row_sign > 0 else np.pi)
                 self.wander += (-self.wander * 0.2 + p.row_wander * self.rng.normal()) * 0.05
                 w = p.k_heading * wrap_angle(heading - pose[2]) + self.wander
-                return self.row_v, float(np.clip(w, -p.w_max, p.w_max))
+                if p.row_speed_wander > 0:          # Ornstein-Uhlenbeck, per 0.05 s call
+                    a = 0.05 / p.row_speed_tau
+                    self.speed_wander += (-a * self.speed_wander + p.row_speed_wander
+                                          * np.sqrt(2 * a) * self.rng.normal())
+                    lim = 2.5 * p.row_speed_wander
+                    self.speed_wander = float(np.clip(self.speed_wander, -lim, lim))
+                return self.row_v + self.speed_wander, float(np.clip(w, -p.w_max, p.w_max))
         while self.phase:
             kind, v, w, amount = self.phase[0]
             if self.seg_ref is None:
-                self.seg_ref = (t, float(pose[2]))
-            t0, yaw0 = self.seg_ref
-            done = (t - t0 >= amount if kind == 'stop'
-                    else abs(wrap_angle(float(pose[2]) - yaw0)) >= amount)
+                self.seg_ref = [t, float(pose[2]), 0.0]   # start, last yaw, turned
+            ref = self.seg_ref
+            ref[2] += abs(wrap_angle(float(pose[2]) - ref[1]))   # accumulate: arcs may
+            ref[1] = float(pose[2])                               # reach 180 deg
+            done = t - ref[0] >= amount if kind == 'stop' else ref[2] >= amount
             if not done:
                 return v, w
             self.phase.pop(0)

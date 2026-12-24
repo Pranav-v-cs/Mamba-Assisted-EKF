@@ -18,9 +18,16 @@ zone (from ground truth) is labelled as wheel_slip
 
 IMU readings are reduced to (yaw rate, gravity-compensated forward acceleration)
 with mamba_ekf.imu, the same as the nodes do at runtime.
+
+``--imu-model rosario`` (simulated Rosario-like robot) instead treats the IMU like the
+Rosario v1 converter does, for training data comparable with the real dataset: the
+message orientation is ignored (the real IMU has none), speed-dependent vibration fitted
+to Rosario v1 is added (mamba_ekf.vibration), and gravity is removed with
+datasets.rosario.planar_imu_series. The vibration is seeded from the bag name's number.
 """
 
 import argparse
+import re
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +57,9 @@ def gps_cov(msg):
 
 EXTRACTORS = {
     'imu': lambda m, compensate=True: {'imu': list(planar_imu_msg(m, compensate))},
+    'imu_raw': lambda m: {'imu_raw': [m.angular_velocity.x, m.angular_velocity.y,
+                                      m.angular_velocity.z, m.linear_acceleration.x,
+                                      m.linear_acceleration.y, m.linear_acceleration.z]},
     'wheel': lambda m: {'wheel': [m.twist.twist.linear.x, m.twist.twist.angular.z]},
     'gps': lambda m: {'gps': [m.latitude, m.longitude], 'gps_cov': gps_cov(m),
                       'gps_status': m.status.status},
@@ -63,7 +73,8 @@ TIME_FIELD = {'imu': 'imu_t', 'wheel': 'wheel_t', 'gps': 'gps_t', 'cmd': 'cmd_t'
 
 
 def read_bag(path: str, topics: dict[str, str], optional=('gt', 'label'),
-             gravity_compensation: bool = True) -> Recording:
+             gravity_compensation: bool = True, imu_model: str = 'msg',
+             vibration: bool = True) -> Recording:
     reader = rosbag2_py.SequentialReader()
     reader.open(rosbag2_py.StorageOptions(uri=path),
                 rosbag2_py.ConverterOptions('cdr', 'cdr'))
@@ -86,13 +97,50 @@ def read_bag(path: str, topics: dict[str, str], optional=('gt', 'label'),
         role = role_of[topic]
         columns.setdefault(TIME_FIELD[role], []).append(t_ns * 1e-9)
         msg = deserialize_message(data, msg_cls[topic])
-        values = (EXTRACTORS[role](msg, gravity_compensation) if role == 'imu'
-                  else EXTRACTORS[role](msg))
+        if role == 'imu':
+            values = (EXTRACTORS['imu_raw'](msg) if imu_model == 'rosario'
+                      else EXTRACTORS['imu'](msg, gravity_compensation))
+        else:
+            values = EXTRACTORS[role](msg)
         for key, value in values.items():
             columns.setdefault(key, []).append(value)
 
     arrays = {k: np.asarray(v) for k, v in columns.items()}
-    return Recording(**arrays, name=Path(path).resolve().name)
+    name = Path(path).resolve().name
+    if imu_model == 'rosario':
+        arrays['imu'] = rosario_imu(arrays, name, vibration)
+        arrays.pop('imu_raw')
+    return Recording(**arrays, name=name)
+
+
+def rosario_imu(arrays: dict, name: str, vibration: bool = True) -> np.ndarray:
+    """Planar IMU the way the Rosario v1 converter makes it, plus field vibration."""
+    from mamba_ekf.datasets.rosario import planar_imu_series
+    from mamba_ekf.vibration import add_vibration
+    raw = np.asarray(arrays['imu_raw'], float)
+    imu_t = np.asarray(arrays['imu_t'], float)
+    gyro, accel = raw[:, :3], raw[:, 3:]
+    wheel_t = np.asarray(arrays.get('wheel_t', []), float)
+    wheel_v = (np.asarray(arrays['wheel'], float)[:, 0] if len(wheel_t)
+               else np.zeros(0))
+    if vibration:
+        if 'gt_t' in arrays and len(arrays['gt_t']) > 3:      # true ground speed
+            gt_t, gt = np.asarray(arrays['gt_t'], float), np.asarray(arrays['gt'], float)
+            speed_t, first = np.unique(gt_t, return_index=True)   # bags repeat stamps
+            speed = np.hypot(*np.gradient(gt[first, :2], speed_t, axis=0).T)
+        else:
+            speed_t, speed = wheel_t, np.abs(wheel_v)
+        digits = re.findall(r'\d+', name)
+        rng = np.random.default_rng([int(digits[-1]) if digits else 0, 0x76696272])
+        gyro, accel, _ = add_vibration(imu_t, gyro, accel, speed_t, speed, rng)
+    if len(wheel_t):                                   # planar_imu_series needs
+        wheel_t, first = np.unique(wheel_t, return_index=True)   # increasing times
+        wheel_v = wheel_v[first]
+    imu = planar_imu_series(imu_t, gyro, accel, wheel_t if len(wheel_t) else None,
+                            wheel_v if len(wheel_t) else None)
+    if not np.isfinite(imu).all():
+        raise SystemExit(f'{name}: Rosario-style IMU processing produced non-finite values')
+    return imu
 
 
 def main():
@@ -115,6 +163,11 @@ def main():
                     help='grow slip zones by this much [m] (robot footprint)')
     ap.add_argument('--no-gravity-compensation', action='store_true',
                     help='keep raw gyro z / accel x (only for flat worlds)')
+    ap.add_argument('--imu-model', choices=('msg', 'rosario'), default='msg',
+                    help="'rosario': process the IMU like the Rosario v1 converter (no "
+                         'orientation, field vibration added); see the module docstring')
+    ap.add_argument('--no-vibration', action='store_true',
+                    help='with --imu-model rosario: do not add vibration')
     ap.add_argument('--max-gap', type=float, default=1.0,
                     help='reject a bag whose IMU or ground truth has a gap longer than this '
                          '[s] (lost messages); 0 disables')
@@ -127,7 +180,8 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     for bag in args.bags:
-        rec = read_bag(bag, topics, gravity_compensation=not args.no_gravity_compensation)
+        rec = read_bag(bag, topics, gravity_compensation=not args.no_gravity_compensation,
+                       imu_model=args.imu_model, vibration=not args.no_vibration)
         # injected dropouts only hit wheel and GPS, so IMU / GT gaps mean lost messages
         for name, t in (('imu', rec.imu_t), ('ground truth', rec.gt_t)):
             gap = np.diff(t).max(initial=0.0)

@@ -86,6 +86,11 @@ class RosarioParams:
     hall_timeout: float = 0.5          # s without an edge -> 0 rpm
     steer_offset_error: float = 0.0    # rad, true straight-ahead vs believed offset
     steer_scale_error: float = 0.0     # relative error of the encoder scale
+    # Speed jitter of the rpm reading (wheel bounce in the furrows, uneven Hall edge
+    # spacing), relative std per 10 Hz sample, common to both rear wheels. Calibrated
+    # on Rosario v1 02+04: their wheel speed has ~0.05 m/s more sample-to-sample
+    # noise than the Hall model alone gives at ~1.1 m/s.
+    rpm_jitter: float = 0.0
     # --- odometry pipeline: create_bagfile.py constants (believed) --------------------
     odom_rate: float = 10.0            # Hz
     odom_dt: float = 0.1               # s, fixed dt of the pose integration
@@ -129,7 +134,7 @@ def sample_rosario(seed: int) -> RosarioParams:
     mu_long = u(0.6, 0.9)
     return RosarioParams(
         wheelbase=u(1.58, 1.66),
-        wheel_radius=b.wheel_radius * u(0.985, 1.015),
+        wheel_radius=b.wheel_radius * u(1.0, 1.06),
         track=u(1.15, 1.45),
         base_mass=u(90.0, 130.0),
         payload=u(0.0, 30.0),
@@ -140,6 +145,9 @@ def sample_rosario(seed: int) -> RosarioParams:
         joint_damping=b.joint_damping * u(0.8, 1.2),
         gearbox_friction=b.gearbox_friction * u(0.8, 1.2),
         rolling_resistance=u(0.05, 0.15),
+        # effective rolling radius: Rosario v1 02+04 wheel odometry reads 2-5% below
+        # the RTK speed (median ratio 0.95-0.98) with the believed 0.285 m radius
+        rpm_jitter=u(0.03, 0.06),
         steer_rate_max=u(15.0, 30.0) * DEG,
         mu_long=mu_long,
         mu_lat=mu_long * u(0.7, 1.0),
@@ -255,8 +263,9 @@ class HallSpeed:
 class RosarioOdometry:
     """/odom as recorded in the Rosario dataset (see the module docstring)."""
 
-    def __init__(self, params: RosarioParams):
+    def __init__(self, params: RosarioParams, seed: int = 0):
         self.p = params
+        self.rng = np.random.default_rng([seed, 0x6F646F6D])
         self.hall = [HallSpeed(params.hall_cpr, params.hall_window, params.hall_timeout)
                      for _ in range(2)]
         self.t = None
@@ -309,7 +318,8 @@ class RosarioOdometry:
             return False
         self.t = t
         p = self.p
-        rpm = self.rpm_reading(*(float(round(h.rpm(t))) for h in self.hall))
+        jitter = 1.0 + p.rpm_jitter * float(self.rng.normal()) if p.rpm_jitter > 0 else 1.0
+        rpm = self.rpm_reading(*(float(round(h.rpm(t) * jitter)) for h in self.hall))
         self.bearing = self.bearing_units(delta_true)
         delta = self.believed_delta(self.bearing)
         vel = rpm * math.pi * p.odom_wheel_diameter / 60.0 * self.direction
