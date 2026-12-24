@@ -124,12 +124,15 @@ def _valid_ends(mask: np.ndarray, window: int, horizon: int) -> np.ndarray:
 def lagged_linear_mse(task: Task, train: list[np.ndarray], train_masks: list[np.ndarray],
                       val: list[np.ndarray], val_masks: list[np.ndarray],
                       input_mask: np.ndarray, lags: int, window: int,
-                      ridge: float = 1e-6) -> np.ndarray:
+                      ridge: float = 1e-6, per_run: bool = False):
     """Per-target validation MSE of a linear predictor that sees each head's inputs at the
     last ``lags`` rows (finite impulse response), scored on the rows that end a full,
-    undisturbed ``window``: the rows on which a model of that window is used."""
+    undisturbed ``window``: the rows on which a model of that window is used.
+
+    With ``per_run`` also returns the per-target MSE of each validation sequence,
+    shape (len(val), n_targets), NaN for sequences without a scorable row."""
     lags = min(lags, window)
-    out, col = [], 0
+    out, runs, col = [], [], 0
     for head, head_mask in zip(task.heads, task.head_masks()):
         cols = np.flatnonzero(np.asarray(head_mask) * input_mask)
         idx = task.target_idx[col:col + len(head.targets)]
@@ -151,10 +154,15 @@ def lagged_linear_mse(task: Task, train: list[np.ndarray], train_masks: list[np.
         coef = np.linalg.solve(xx + ridge * max(count, 1) * np.eye(n), xy)
         err = [y - x @ coef for x, y in (rows(s, m) for s, m in zip(val, val_masks))]
         out.append((np.concatenate(err) ** 2).mean(axis=0))
+        runs.append(np.array([(e ** 2).mean(axis=0) if len(e) else np.full(len(idx), np.nan)
+                              for e in err]).reshape(len(err), len(idx)))
+    if per_run:
+        return np.concatenate(out), np.concatenate(runs, axis=1)
     return np.concatenate(out)
 
 
 HISTORY_LAGS = (1, 20, 100)
+SIGNIFICANCE_LAGS = 20      # linear+history predictor scored per recording (see analysis)
 
 
 @torch.no_grad()
@@ -165,15 +173,20 @@ def history_baseline(ckpt_path: str, data: list[str], device: str = 'auto',
 
     Both are scored on identical validation rows, using the model's output at the end of
     a full window, as the filter does. Returns MSEs averaged over targets (normalised
-    units): ``net`` and ``linear`` = {lags: mse}. Needs no retraining. The linear fits do
-    not depend on architecture or seed; pass a dict as ``cache`` to reuse them.
+    units): ``net`` and ``linear`` = {lags: mse}, plus ``per_recording``: the same MSEs
+    per validation segment (the held-out tail of each training recording), for the net
+    and the ``SIGNIFICANCE_LAGS``-lag linear predictor, as lists aligned with
+    ``per_recording['recordings']`` (NaN: no scorable row). Needs no retraining. The
+    linear fits do not depend on architecture or seed; pass a dict as ``cache`` to reuse
+    them.
     """
     device = torch.device(device if device != 'auto'
                           else 'cuda' if torch.cuda.is_available() else 'cpu')
     model, ckpt = load_checkpoint(ckpt_path, device)
     cfg = TrainConfig(**ckpt['train_config'])
     task, window, h = TASKS[ckpt['task']], cfg.window, ckpt['horizon']
-    seqs, masks, _ = load_sequences(select_runs(data, cfg.train_runs), cfg.label_margin)
+    runs = select_runs(data, cfg.train_runs)
+    seqs, masks, _ = load_sequences(runs, cfg.label_margin)
     mean, std = np.asarray(ckpt['feature_mean']), np.asarray(ckpt['feature_std'])
     seqs = [((s - mean) / std).astype(np.float32) for s in seqs]
     split = [int(len(s) * (1.0 - cfg.val_fraction)) for s in seqs]
@@ -181,22 +194,32 @@ def history_baseline(ckpt_path: str, data: list[str], device: str = 'auto',
     train_m, val_m = [m[:k] for m, k in zip(masks, split)], [m[k:] for m, k in zip(masks, split)]
     input_mask = np.asarray(ckpt['input_mask'], dtype=np.float32)
 
-    sq, n = 0.0, 0
+    sq, n, net_runs = 0.0, 0, []
     for s, m in zip(val, val_m):
         ends = _valid_ends(m, window, h)
+        run_sq = np.zeros(len(task.target_idx))
         for i in range(0, len(ends), batch_size):
             t = ends[i:i + batch_size]
             x = torch.from_numpy(s[t[:, None] + np.arange(1 - window, 1)] * input_mask)
             err = model(x.to(device))[:, -1].cpu().numpy() - s[t + h][:, task.target_idx]
-            sq = sq + (err ** 2).sum(axis=0)
-            n += len(t)
+            run_sq = run_sq + (err ** 2).sum(axis=0)
+        sq = sq + run_sq
+        n += len(ends)
+        net_runs.append(float(np.mean(run_sq / len(ends))) if len(ends) else float('nan'))
     cache = {} if cache is None else cache
     key = (tuple(data), task.name, window, cfg.train_runs, cfg.val_fraction,
            cfg.label_margin, tuple(input_mask.tolist()), tuple(lags))
     if key not in cache:
-        cache[key] = {k: float(lagged_linear_mse(task, train, train_m, val, val_m, input_mask,
-                                                 k, window).mean()) for k in lags}
-    return {'net': float(np.mean(sq / n)), 'linear': cache[key], 'rows': n}
+        linear = {k: float(lagged_linear_mse(task, train, train_m, val, val_m, input_mask,
+                                             k, window).mean()) for k in lags}
+        _, per_run = lagged_linear_mse(task, train, train_m, val, val_m, input_mask,
+                                       SIGNIFICANCE_LAGS, window, per_run=True)
+        cache[key] = (linear, [float(v) for v in per_run.mean(axis=1)])
+    linear, linear_runs = cache[key]
+    return {'net': float(np.mean(sq / n)), 'linear': linear, 'rows': n,
+            'per_recording': {'recordings': [Path(p).stem for p in runs],
+                              'lags': SIGNIFICANCE_LAGS, 'net': net_runs,
+                              'linear': linear_runs}}
 
 
 @dataclass
@@ -358,12 +381,14 @@ def main():
     ap.add_argument('--d-model', type=int, default=64)
     ap.add_argument('--n-layers', type=int, default=2)
     ap.add_argument('--d-state', type=int, help='Mamba state size (mamba only)')
+    ap.add_argument('--lags', type=int, default=20, help='FIR length (linear only)')
     ap.add_argument('--drop-features', default='',
                     help=f'comma-separated inputs to zero out, from {",".join(FEATURES)}')
     ap.add_argument('--device', default='auto')
     args = ap.parse_args()
 
-    model_kwargs = {'d_model': args.d_model, 'n_layers': args.n_layers}
+    model_kwargs = ({'lags': args.lags} if args.arch == 'linear'
+                    else {'d_model': args.d_model, 'n_layers': args.n_layers})
     if args.d_state is not None:
         model_kwargs['d_state'] = args.d_state
     cfg = TrainConfig(
