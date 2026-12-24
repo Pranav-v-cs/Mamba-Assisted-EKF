@@ -9,6 +9,10 @@
 
 name: paper
 device: auto                 # training / prediction device; filter replay runs on CPU workers
+# Nominal filter noise and localizer settings (gating, GPS covariance use) for every
+# method, read from the live esekf_node parameter file so offline and live agree.
+# Default when omitted: the package's config/localization.yaml.
+filter_config: ../src/mamba_ekf/config/localization.yaml
 
 # Three disjoint sets of independent simulation runs. Statistics treat *recordings*
 # as the independent units, so the number of eval recordings sets the statistical
@@ -26,7 +30,7 @@ data:
 
 evaluation:
   scenarios: [wheel_slip, gps_degradation, sensor_faults, mixed, slip_in_gps_outage,
-              gnss_outage, mud]   # names or YAML paths
+              gnss_outage, mud, long_memory]   # names or YAML paths
   injection_seeds: [0, 1, 2, 3, 4]
   include_clean: true        # also score undisturbed runs (false alarms, nominal cost)
   # Severity sweeps: one event per episode at increasing severity ('{value}' is filled
@@ -63,7 +67,9 @@ evaluation:
 tuning:
   injection_seeds: [100, 101]          # scenarios default to evaluation.scenarios
   objective: rmse_pos
-  max_false_alarm: null                # e.g. 0.05 to require <= 5% false alarms
+  max_false_alarm: 0.05                # require <= 5% false alarms on nominal ticks; a
+                                       # method with no such candidate falls back to its
+                                       # quietest one (logged, constraint_met: false)
 
 analysis:
   unit: recording            # recording (default, correct) | episode
@@ -74,12 +80,15 @@ training:
   seeds: [0, 1, 2]
   defaults: {epochs: 30, window: 100, batch_size: 64, lr: 0.001}
 
-# Shared tuning grids (YAML anchors). Learned methods all get the same detector grid,
-# and the NIS baseline gets the same threshold/gain grid, so no method is tuned more
-# carefully than another.
+# Shared tuning grids (YAML anchors). Learned methods all get the same detector grid.
+# The NIS baseline gets a wider threshold/gain grid plus its EWMA smoothing factor
+# (NIS per dof is chi-square distributed, heavier-tailed than the learned residual
+# score, and its best smoothing is not known a priori), so the classical baseline is
+# not under-tuned: 6 x 5 x 3 = 90 candidates vs 12 for the learned detectors.
 x-grids:
   detector: &detector {monitor.threshold: [1.5, 2.0, 3.0, 5.0], monitor.gain: [0.5, 1.0, 2.0]}
-  nis: &nis_grid {threshold: [1.5, 2.0, 3.0, 5.0], gain: [0.5, 1.0, 2.0]}
+  nis: &nis_grid {threshold: [1.0, 1.5, 2.0, 3.0, 5.0, 8.0], gain: [0.25, 0.5, 1.0, 2.0, 4.0],
+                  ewma_alpha: [0.03, 0.1, 0.3]}
 
 # ------------------------------------------------------------------ models
 # TrainConfig fields; `base` inherits from another model, `model` holds arch kwargs.
@@ -94,6 +103,9 @@ models:
   transformer: {arch: transformer, model: {d_model: 64, n_layers: 2, n_heads: 4}}
   tcn:         {arch: tcn, model: {d_model: 64, n_layers: 6}}     # receptive field 127
   mlp:         {arch: mlp, model: {d_model: 128, n_layers: 2, lookback: 10}}
+  # linear with history: causal FIR over the last 20 samples (1 s) per head, trained like
+  # the networks; the detector a learned nonlinear model has to beat
+  linear:      {arch: linear, model: {lags: 20}}
 
   mamba_ar:      {base: mamba, task: autoregressive}
   mamba_nocmd:   {base: mamba, drop_features: [cmd_v, cmd_w]}      # IMU <-> wheels only
@@ -125,8 +137,9 @@ models:
 # the model's training window); `groups` limits adapted scales; `tune` maps dotted
 # parameter paths to candidate values.
 #
-# The fixed ESEKF's nominal noise (config/localization.yaml) should come from the
-# simulated sensors' specifications; it is shared by every method and not tuned.
+# The fixed ESEKF's nominal noise (filter_config, i.e. config/localization.yaml) should
+# come from the simulated sensors' specifications; it is shared by every method and not
+# tuned (`noise` / `noise_scale` act relative to it).
 methods:
   fixed:  {type: fixed, label: ESEKF}
   robust: {type: fixed, label: Robust ESEKF (χ²),          # Mahalanobis-test R inflation
@@ -138,6 +151,7 @@ methods:
   sage_husa: {type: sage_husa, label: Sage-Husa AKF, b: 0.97,
               tune: {b: [0.9, 0.95, 0.97, 0.99]}}
 
+  linear:      {type: learned, model: linear, label: Linear-FIR-AESEKF, tune: *detector}
   mlp:         {type: learned, model: mlp, label: MLP-AESEKF, tune: *detector}
   tcn:         {type: learned, model: tcn, label: TCN-AESEKF, tune: *detector}
   gru:         {type: learned, model: gru, label: GRU-AESEKF, tune: *detector}
@@ -210,8 +224,8 @@ methods:
 studies:
   comparison:
     description: Proposed method vs classical and learned adaptive filters.
-    methods: [fixed, robust, nis, iae, sage_husa, mlp, tcn, gru, lstm, transformer, mamba,
-              hybrid, oracle, rtk, fg_isam2, fg_batch]
+    methods: [fixed, robust, nis, iae, sage_husa, linear, mlp, tcn, gru, lstm, transformer,
+              mamba, hybrid, oracle, rtk, fg_isam2, fg_batch]
     reference: mamba
   ablation:
     description: Contribution of each component of the proposed method.

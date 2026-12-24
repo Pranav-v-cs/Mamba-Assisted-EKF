@@ -693,6 +693,247 @@ def write_training_table(train: pd.DataFrame, out: Path) -> str:
     return '\n'.join(md) + '\n'
 
 
+def _wilcoxon(d: np.ndarray) -> float:
+    """Two-sided Wilcoxon signed-rank p of paired differences (exact for small n)."""
+    nz = d[d != 0]
+    if len(nz) >= 2:
+        return float(stats.wilcoxon(nz).pvalue)
+    return 1.0 if len(d) and not len(nz) else np.nan
+
+
+def prediction_significance(exp, out: Path, study='comparison') -> tuple[pd.DataFrame,
+                                                                          pd.DataFrame]:
+    """Are the models' prediction errors really different?
+
+    Per validation segment (the held-out tail of each training recording, from
+    models/history_baseline.json) the MSE of each model of ``study`` is averaged over
+    training seeds; every pair of models, and every model against the linear predictor
+    with history (``per_recording.lags`` lags), is compared with a two-sided Wilcoxon
+    signed-rank test over recordings, Holm-corrected over all these tests together.
+    Returns (per-model summary, pairwise tests); empty frames if nothing is available.
+    """
+    path = out / 'models' / 'history_baseline.json'
+    if study not in exp.studies or not path.exists():
+        return pd.DataFrame(), pd.DataFrame()
+    hist = json.loads(path.read_text())
+    models = list(dict.fromkeys(m for name in exp.studies[study].methods
+                                for m in method_models(exp.methods[name])))
+    net, lin, seeds, lags = {}, {}, {}, None
+    for model in models:
+        rows_net, rows_lin = [], []
+        for seed in exp.train_seeds:
+            r = hist.get(f'{model}_{exp.model_hash(model)}_s{seed}.pt', {})
+            per = r.get('per_recording')
+            if not per:
+                continue
+            lags = per.get('lags', lags)
+            rows_net.append(pd.Series(per['net'], index=per['recordings'], dtype=float))
+            rows_lin.append(pd.Series(per['linear'], index=per['recordings'], dtype=float))
+        if rows_net:
+            net[model] = pd.concat(rows_net, axis=1).mean(axis=1)
+            lin[model] = pd.concat(rows_lin, axis=1).mean(axis=1)
+            seeds[model] = len(rows_net)
+    if len(net) < 1:
+        return pd.DataFrame(), pd.DataFrame()
+    models = [m for m in models if m in net]
+    linear_name = f'linear+history ({lags} lags)'
+
+    def compare(a_name, a, b_name, b):
+        joined = pd.concat([a, b], axis=1, keys=['a', 'b'], join='inner').dropna()
+        d = (joined.a - joined.b).to_numpy()
+        return {'model': a_name, 'other': b_name, 'n': len(d),
+                'wins': int((d < 0).sum()), 'losses': int((d > 0).sum()),
+                'mean_model': float(joined.a.mean()) if len(d) else np.nan,
+                'mean_other': float(joined.b.mean()) if len(d) else np.nan,
+                'median_diff': float(np.median(d)) if len(d) else np.nan,
+                'p': _wilcoxon(d)}
+
+    tests = [compare(a, net[a], b, net[b])
+             for i, a in enumerate(models) for b in models[i + 1:]]
+    tests += [compare(m, net[m], linear_name, lin[m]) for m in models]
+    tests = pd.DataFrame(tests)
+    tests['p_holm'] = holm(tests['p'].to_numpy())
+    tests['significant'] = tests['p_holm'] < exp.analysis.alpha
+    summary = pd.DataFrame([{
+        'model': m, 'arch': exp.models[m]['arch'], 'seeds': seeds[m],
+        'n': int(net[m].notna().sum()), 'mse_mean': float(net[m].mean()),
+        'mse_std': float(net[m].std(ddof=1)) if net[m].notna().sum() > 1 else np.nan,
+        'linear_hist_mean': float(lin[m].mean())} for m in models])
+    summary.attrs.update(linear_name=linear_name, study=study, lags=lags,
+                         val_fraction=exp.models[models[0]].get('val_fraction'))
+    return summary, tests
+
+
+def write_prediction_significance(summary: pd.DataFrame, tests: pd.DataFrame, out: Path,
+                                  alpha: float) -> str:
+    """tables/prediction_significance.tex; returns the report.md section."""
+    models = list(summary.model)
+    linear_name = summary.attrs['linear_name']
+    n = int(summary.n.max())
+
+    def cell(a, b):
+        if a == b:
+            return '--', ''
+        t = tests[(tests.model == a) & (tests.other == b)]
+        flip = not len(t)
+        if flip:
+            t = tests[(tests.model == b) & (tests.other == a)]
+        if not len(t):
+            return '--', ''
+        t = t.iloc[0]
+        wins = t.losses if flip else t.wins
+        mark = ''
+        if t.significant:
+            better = (t.median_diff < 0) != flip
+            mark = '+' if better else '-'
+        return f'{wins}/{t.n}', mark
+
+    header = ['Val. MSE'] + models + ['Linear+hist.']
+    rows = []
+    for a in models:
+        s = summary[summary.model == a].iloc[0]
+        cells = [(_fmt(s.mse_mean, s.mse_std, 4), '')]
+        cells += [cell(a, b) for b in models]
+        cells.append(cell(a, linear_name))
+        rows.append((a, cells))
+    val = summary.attrs.get('val_fraction')
+    seg = (f'the last {100 * val:.0f}% of each of the {n} training recordings'
+           if val else f'the held-out tail of each of the {n} training recordings')
+    caption = (f'Prediction error of the {summary.attrs["study"]} study models on '
+               f'validation segments: {seg}. These segments come from the training '
+               'recordings (held out from fitting, but the same runs), not from the '
+               'evaluation recordings. Val. MSE: mean ± std over recordings (normalised '
+               'units, averaged over training seeds). Cell (row, column): recordings on which '
+               'the row model has the lower MSE, out of N; Linear+hist.: against a linear '
+               f'least-squares predictor over the last {summary.attrs["lags"]} '
+               'samples on the same rows. † / ‡: significantly lower / higher MSE (paired '
+               f'two-sided Wilcoxon signed-rank over recordings, Holm-corrected over all '
+               f'{len(tests)} tests, p < {alpha}).')
+    if min_attainable_p(n) >= alpha:
+        caption += (f' With {n} recordings no test can reach significance (smallest '
+                    f'attainable p = {min_attainable_p(n):.3g}).')
+    mark_tex = {'+': r'$^{\dagger}$', '-': r'$^{\ddagger}$', '': ''}
+    tex = [r'\begin{table*}[t]', r'\centering', r'\small', rf'\caption{{{_tex(caption)}}}',
+           r'\label{tab:prediction-significance}', r'\resizebox{\linewidth}{!}{%',
+           r'\begin{tabular}{l' + 'c' * len(header) + '}', r'\toprule',
+           'Model & ' + ' & '.join(_tex(h) for h in header) + r' \\', r'\midrule']
+    for a, cells in rows:
+        tex.append(_tex(a) + ' & ' + ' & '.join(
+            t.replace('±', r'$\pm$') + mark_tex[m] for t, m in cells) + r' \\')
+    tex += [r'\bottomrule', r'\end{tabular}%', '}', r'\end{table*}']
+    (out / 'prediction_significance.tex').write_text('\n'.join(tex) + '\n')
+    md = ['## Prediction significance (validation segments of the training recordings)\n',
+          caption + '\n', '| Model | ' + ' | '.join(header) + ' |',
+          '|---|' + '---|' * len(header)]
+    for a, cells in rows:
+        md.append(f'| {a} | ' + ' | '.join(
+            t + {'+': ' †', '-': ' ‡', '': ''}[m] for t, m in cells) + ' |')
+    return '\n'.join(md) + '\n'
+
+
+PI_SERIES = ('#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2',
+             '#ec4647')        # validated categorical order, one colour per architecture
+
+
+def write_pi_benchmark(path: Path, adir: Path) -> str:
+    """Figure + table from tools/pi_bench output (<results>/pi_bench.json), if present.
+
+    figures/pi_latency_window: median per-tick latency vs window length per architecture
+    (solid: window mode, dashed: stream mode), one panel per thread count, with the
+    tick budget; tables/pi_latency.tex: the bundled checkpoints. Returns the report.md
+    section ('' if there is no benchmark file)."""
+    if not path.exists():
+        return ''
+    data = json.loads(path.read_text())
+    sweep = pd.DataFrame([r for r in data.get('sweep', []) if 'skipped' not in r])
+    ckpt = pd.DataFrame([r for r in data.get('checkpoints', []) if 'skipped' not in r])
+    system = data.get('system', {})
+    budget = data.get('tick_budget_ms', 50.0)
+    device = system.get('model') or system.get('machine', '?')
+    md = [f'## Embedded latency ({device})\n',
+          f'torch {system.get("torch")}, {system.get("cpus")} cores; '
+          f'per-tick latency through MambaMonitor after warm-up; tick budget {budget:.0f} ms.']
+    throttled = sorted({t['value'] for t in data.get('throttled', [])} - {'0x0', '0'})
+    if throttled:
+        md.append(f'**Warning:** throttling / under-voltage flags during the run: {throttled}.')
+    freqs = [np.mean(f['mhz']) for f in data.get('cpu_freq', []) if f.get('mhz')]
+    if freqs:
+        md.append(f'CPU frequency during the run: {min(freqs):.0f}-{max(freqs):.0f} MHz '
+                  f'(mean over cores).')
+    temps = [t['celsius'] for t in data.get('temperature', [])]
+    if temps:
+        md.append(f'SoC temperature: max {max(temps):.1f} °C.')
+    md.append('')
+
+    if len(sweep):
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        threads = sorted(sweep.threads.unique())
+        archs = list(dict.fromkeys(sweep.arch))
+        color = {a: PI_SERIES[k % len(PI_SERIES)] for k, a in enumerate(archs)}
+        fig, axes = plt.subplots(1, len(threads), figsize=(4.2 * len(threads), 3.4),
+                                 sharey=True, squeeze=False)
+        for ax, th in zip(axes[0], threads):
+            for arch in archs:
+                for mode, ls in (('window', '-'), ('stream', '--')):
+                    c = sweep[(sweep.arch == arch) & (sweep['mode'] == mode)
+                              & (sweep.threads == th)].sort_values('window')
+                    if not len(c):
+                        continue
+                    ax.plot(c.window, c.p50_ms, ls=ls, marker='o', ms=4, lw=1.6,
+                            color=color[arch], label=f'{arch} ({mode})')
+            ax.axhline(budget, color='#666666', lw=0.8, ls=':')
+            ax.annotate(f'{budget:.0f} ms budget', (1.0, budget), xycoords=('axes fraction',
+                        'data'), xytext=(-2, 2), textcoords='offset points', ha='right',
+                        fontsize=7, color='#666666')
+            ax.set_xscale('log')
+            ax.set_yscale('log')
+            ax.set_xlabel('Window length L [samples]')
+            ax.set_title(f'{th} thread{"s" if th > 1 else ""}', fontsize=9)
+            ax.grid(alpha=0.3)
+        axes[0][0].set_ylabel('Median latency per tick [ms]')
+        axes[0][-1].legend(fontsize=6, frameon=False)
+        fig.suptitle(f'Per-tick latency vs window length ({device})', fontsize=9)
+        fig.tight_layout()
+        for ext in ('pdf', 'png'):
+            fig.savefig(adir / 'figures' / f'pi_latency_window.{ext}', dpi=150)
+        plt.close(fig)
+        sweep.to_csv(adir / 'pi_latency_sweep.csv', index=False)
+        md.append('Latency vs window length: `figures/pi_latency_window.pdf`.\n')
+
+    if len(ckpt):
+        ckpt.to_csv(adir / 'pi_latency.csv', index=False)
+        threads = sorted(ckpt.threads.unique())
+        header = ['Arch', 'Params', 'L', 'Mode'] + [
+            f'{q} [ms], {t}t' for t in threads for q in ('mean', 'p95', 'p99')] + ['Peak RSS [MB]']
+        rows = []
+        for (name, mode), g in ckpt.groupby(['name', 'mode'], sort=False):
+            r0 = g.iloc[0]
+            cells = [r0.arch, f'{int(r0.params):,}', str(int(r0.window)), mode]
+            for t in threads:
+                r = g[g.threads == t]
+                cells += ([f'{r.iloc[0][q]:.2f}' for q in ('mean_ms', 'p95_ms', 'p99_ms')]
+                          if len(r) else ['--'] * 3)
+            cells.append(f'{g.peak_rss_mb.max():.0f}' if 'peak_rss_mb' in g else '--')
+            rows.append(cells)
+        cap = (f'Per-tick detector latency on {device} (torch {system.get("torch")}): '
+               'trained checkpoints (seed 0) through MambaMonitor, window mode re-runs the '
+               'history window, stream mode takes one recurrent step; statistics after '
+               f'warm-up. Tick budget {budget:.0f} ms (20 Hz). Peak RSS is the process '
+               'high-water mark (cumulative over the run).')
+        tex = [r'\begin{table}[t]', r'\centering', r'\small', rf'\caption{{{_tex(cap)}}}',
+               r'\label{tab:pi-latency}', r'\resizebox{\linewidth}{!}{%',
+               r'\begin{tabular}{llrl' + 'r' * (len(header) - 4) + '}', r'\toprule',
+               ' & '.join(_tex(h) for h in header) + r' \\', r'\midrule']
+        tex += [' & '.join(_tex(c) for c in cells) + r' \\' for cells in rows]
+        tex += [r'\bottomrule', r'\end{tabular}%', '}', r'\end{table}']
+        (adir / 'tables' / 'pi_latency.tex').write_text('\n'.join(tex) + '\n')
+        md += ['| ' + ' | '.join(header) + ' |', '|' + '---|' * len(header)]
+        md += ['| ' + ' | '.join(cells) + ' |' for cells in rows]
+    return '\n'.join(md) + '\n'
+
+
 def analyze(exp, out: Path, studies=None, log=print):
     out = Path(out)
     runs, events = load_runs(exp, out, studies)
@@ -718,6 +959,11 @@ def analyze(exp, out: Path, studies=None, log=print):
     if len(train):
         train.to_csv(adir / 'training.csv', index=False)
         report.append(write_training_table(train, adir / 'tables'))
+    pred_sum, pred_tests = prediction_significance(exp, out)
+    if len(pred_tests):
+        pred_tests.to_csv(adir / 'prediction_significance.csv', index=False)
+        report.append(write_prediction_significance(pred_sum, pred_tests, adir / 'tables',
+                                                    exp.analysis.alpha))
     for study in exp.studies.values():
         if studies and study.name not in studies:
             continue
@@ -754,6 +1000,10 @@ def analyze(exp, out: Path, studies=None, log=print):
         log(f'[analyze] {study.name}: {len(study.methods)} methods, '
             f'{sub.episode.nunique()} episodes from {sub.recording.nunique()} recordings')
 
+    pi = write_pi_benchmark(out / 'pi_bench.json', adir)
+    if pi:
+        report.append(pi)
+        log('[analyze] added the embedded latency benchmark (pi_bench.json)')
     pd.concat(summaries).to_csv(adir / 'summary.csv', index=False)
     pd.concat(tests_all).to_csv(adir / 'significance.csv', index=False)
     pd.concat(events_all).to_csv(adir / 'events_summary.csv', index=False)
@@ -780,6 +1030,8 @@ def _protocol_note(exp, runs) -> str:
             'recordings and tests pair recordings.' if ap.unit == 'recording' else
             'Episodes are treated as independent; this overstates significance when '
             'several episodes come from the same recording.'),
+        f'- **Filter:** nominal noise and localizer settings from '
+        f'`{exp.filter.get("path", "dataclass defaults")}` (the live esekf_node parameters).',
         f"- **Tests:** paired two-sided Wilcoxon signed-rank vs. each study's reference, "
         f'Holm-corrected, alpha = {ap.alpha}; 95% bootstrap CIs ({ap.bootstrap} resamples).',
     ]
@@ -805,7 +1057,13 @@ def _protocol_note(exp, runs) -> str:
                         if exp.tuning.max_false_alarm is not None else '') + ':')
         for name, best in exp.tuned.items():
             values = ', '.join(f'{k} = {v}' for k, v in best.items())
-            lines.append(f'  - {exp.methods[name]["label"]}: {values}')
+            unmet = (' (**no candidate met the false-alarm cap**: the candidate with the '
+                     'lowest false-alarm rate was used)' if name in exp.tuning_unmet else '')
+            lines.append(f'  - {exp.methods[name]["label"]}: {values}{unmet}')
+        if exp.tuning_unmet:
+            lines.append(f'  - Constraint not met for: '
+                         + ', '.join(exp.methods[n]['label'] for n in exp.tuning_unmet)
+                         + ' (`constraint_met: false` in the tuning JSON).')
     return '\n'.join(lines) + '\n'
 
 

@@ -19,6 +19,8 @@ declare -A modules=(
   [benchmark_model]=mamba_ekf.evaluation.benchmark
   [run_experiment]=mamba_ekf.experiments.runner
   [analyze_experiment]=mamba_ekf.experiments.analysis
+  [worked_example]=mamba_ekf.experiments.worked_example
+  [pi_bundle]=mamba_ekf.experiments.pi_bundle
 )
 
 cmd=${1:-}
