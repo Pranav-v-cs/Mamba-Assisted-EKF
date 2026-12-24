@@ -12,6 +12,8 @@
 # must not overlap between splits (each seed is a different terrain). Set
 # SCENARIO=<name> to also inject a scenario online (recorded under /disturbed).
 # Set DRIVE_PROFILE=aggressive for the manoeuvre stress test (default: nominal).
+# BASE=ideal|motor|rosario picks the robot base (default ideal); the Rosario-dataset
+# robot goes with DRIVE_PROFILE=rosario (crop rows and reversing headland turns).
 # Runs are sequential: one simulator at a time. For parallel collection start several
 # copies on disjoint seeds, each with its own ROS_DOMAIN_ID and GZ_PARTITION.
 # ROS 2 and Gazebo traffic stays on loopback (a network change mid-run loses messages);

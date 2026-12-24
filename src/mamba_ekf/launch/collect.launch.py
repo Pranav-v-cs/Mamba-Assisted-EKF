@@ -82,8 +82,9 @@ def generate_launch_description():
         DeclareLaunchArgument('headless', default_value='true', description='no Gazebo GUI'),
         DeclareLaunchArgument('base', default_value='ideal',
                               description='robot base: ideal (DiffDrive) | motor (torque-'
-                                          'limited motors, encoder odometry)'),
+                                          'limited motors, encoder odometry) | rosario '
+                                          '(Rosario dataset robot; use drive_profile:=rosario)'),
         DeclareLaunchArgument('drive_profile', default_value='nominal',
-                              description='driving profile (nominal | aggressive)'),
+                              description='driving profile (nominal | aggressive | rosario)'),
         OpaqueFunction(function=launch_setup),
     ])
