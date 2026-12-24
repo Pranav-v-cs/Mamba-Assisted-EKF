@@ -11,6 +11,7 @@ from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 
 from mamba_ekf_sim.base import MotorParams, motor_model_sdf, sample_motor
+from mamba_ekf_sim.rosario_base import RosarioParams, rosario_model_sdf, sample_rosario
 from mamba_ekf_sim.terrain.generate_world import height_at
 
 BRIDGE_TOPICS = [
@@ -52,10 +53,24 @@ def _robot_nodes(context):
         nodes.append(Node(package='mamba_ekf_sim', executable='base_driver', output='screen',
                           parameters=[{'use_sim_time': True, 'seed': seed,
                                        'randomize': randomize}]))
+    elif base == 'rosario':
+        # Rosario weed-removal robot: Ackermann, four hub motors, Rosario-style /odom
+        # (mamba_ekf_sim.rosario_base); the robot SDF is generated, model_file unused
+        randomize = LaunchConfiguration('randomize_motor').perform(context) == 'true'
+        params = sample_rosario(seed) if randomize else RosarioParams()
+        out_dir = tempfile.mkdtemp(prefix='mamba_ekf_rosario_')
+        model_file = os.path.join(out_dir, 'model.sdf')
+        with open(model_file, 'w') as f:
+            f.write(rosario_model_sdf(params))
+        with open(os.path.join(out_dir, 'rosario.json'), 'w') as f:
+            json.dump({'seed': seed, **params.to_dict()}, f, indent=2)
+        nodes.append(Node(package='mamba_ekf_sim', executable='rosario_driver', output='screen',
+                          parameters=[{'use_sim_time': True, 'seed': seed,
+                                       'randomize': randomize}]))
     elif base == 'ideal':
         bridge.append(ODOM_BRIDGE)          # Gazebo DiffDrive publishes the odometry
     else:
-        raise ValueError(f"base must be 'ideal' or 'motor', got {base!r}")
+        raise ValueError(f"base must be 'ideal', 'motor' or 'rosario', got {base!r}")
     nodes.append(Node(package='ros_gz_bridge', executable='parameter_bridge',
                       arguments=bridge, output='screen'))
     nodes.append(Node(
@@ -110,11 +125,14 @@ def generate_launch_description():
         DeclareLaunchArgument('base', default_value='ideal',
                               description='ideal: Gazebo DiffDrive (wheels follow the command '
                                           'exactly); motor: torque-limited wheel motors and '
-                                          'encoder odometry (mamba_ekf_sim.base)'),
+                                          'encoder odometry (mamba_ekf_sim.base); rosario: '
+                                          'the Rosario dataset robot (Ackermann, hub '
+                                          'motors, dataset-style odometry; '
+                                          'mamba_ekf_sim.rosario_base)'),
         DeclareLaunchArgument('seed', default_value='0',
-                              description='seed for the per-run motor parameters (base:=motor)'),
+                              description='seed for the per-run robot parameters (base:=motor|rosario)'),
         DeclareLaunchArgument('randomize_motor', default_value='true',
-                              description='vary motor parameters per seed (base:=motor)'),
+                              description='vary robot parameters per seed (base:=motor|rosario)'),
         DeclareLaunchArgument(
             'model_file',
             default_value=os.path.join(pkg_share, 'models', 'diff_bot', 'model.sdf'),
