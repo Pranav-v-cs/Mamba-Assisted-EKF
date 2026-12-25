@@ -44,6 +44,7 @@ class ESEKFNode(Node):
             ('adaptive_timeout', 0.5),      # s; fall back to nominal noise when stale
             ('gps_gate', LocalizerParams.gps_gate),      # chi2(2) 99.9%; <= 0 disables
             ('gps_max_rejections', LocalizerParams.gps_max_rejections),
+            ('gps_relock', LocalizerParams.gps_relock),
             ('use_gps_covariance', True),
             ('gps_origin_lat', float('nan')),     # ENU datum [deg]; NaN: the first fix
             ('gps_origin_lon', float('nan')),
@@ -57,6 +58,7 @@ class ESEKFNode(Node):
         self.localizer = Localizer(noise, LocalizerParams(
             gps_gate=self.params['gps_gate'],
             gps_max_rejections=self.params['gps_max_rejections'],
+            gps_relock=self.params['gps_relock'],
             use_gps_covariance=self.params['use_gps_covariance']))
         origin = (self.params['gps_origin_lat'], self.params['gps_origin_lon'])
         if np.all(np.isfinite(origin)):

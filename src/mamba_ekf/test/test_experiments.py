@@ -443,7 +443,7 @@ def test_offline_filter_settings_come_from_localization_yaml(tmp_path):
     loc = runner.method_localizer({}, exp.filter['localizer'])
     for f in dc_fields(NoiseParams):
         assert getattr(noise, f.name) == pytest.approx(node[f.name]), f.name
-    for key in ('gps_gate', 'gps_max_rejections', 'use_gps_covariance'):
+    for key in ('gps_gate', 'gps_max_rejections', 'gps_relock', 'use_gps_covariance'):
         assert getattr(loc, key) == node[key], key
     # settings equal to the dataclass defaults leave definition hashes (caches) unchanged
     assert (exp.filter_hash_part == {}) == (

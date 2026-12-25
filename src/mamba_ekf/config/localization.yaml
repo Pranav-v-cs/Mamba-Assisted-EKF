@@ -12,6 +12,9 @@ esekf_node:
     adaptive_timeout: 0.5
     gps_gate: 13.8
     gps_max_rejections: 5
+    # After that many consecutive rejects, widen the position and heading covariance if
+    # the rejected fixes agree with each other (filter drift rather than GPS noise).
+    gps_relock: true
     use_gps_covariance: true
     gyro_noise: 0.01
     accel_noise: 0.1

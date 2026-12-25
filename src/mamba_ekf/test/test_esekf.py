@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from mamba_ekf.esekf import BG, PX, PY, V, YAW, PlanarESEKF, wrap_angle
 
@@ -96,3 +97,50 @@ def test_wheel_noise_grows_with_speed_and_turn_rate():
     assert np.isclose(r['scaled', 0.0][1], 0.05 ** 2)
     assert np.isclose(r['scaled', 0.0][0], 0.05 ** 2 + (0.02 * 2.0) ** 2)
     assert np.isclose(PlanarESEKF(NoiseParams(gyro_bias_init_std=0.01)).P[4, 4], 1e-4)
+
+
+def _locked_out(offset, n=6, relock=True, suspect=False):
+    """An overconfident filter driving at 1 m/s receives fixes displaced by offset(i)."""
+    from mamba_ekf.geo import EARTH_RADIUS
+    from mamba_ekf.localizer import Localizer, LocalizerParams
+    loc = Localizer(params=LocalizerParams(gps_gate=13.8, gps_max_rejections=5,
+                                           gps_relock=relock))
+    loc.gps_suspect = suspect
+    loc.on_imu(0.0, 0.0, 0.0)
+    loc.on_gps(0.0, 77.0)                                    # ENU origin at the equator
+    loc.ekf.x[:] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    loc.ekf.P = np.diag([0.25, 0.25, 0.05 ** 2, 0.01, 1e-6, 1e-4])
+    for i in range(1, n + 1):
+        for k in range(10):
+            loc.on_imu(i - 1 + (k + 1) / 10, 0.0, 0.0)
+        east, north = np.array([float(i), 0.0]) + offset(i)
+        loc.on_gps(np.degrees(north / EARTH_RADIUS), 77.0 + np.degrees(east / EARTH_RADIUS))
+    return loc
+
+
+def _drift(i):
+    return np.array([0.0, 20.0 + 1.0 * i])
+
+
+def test_relock_widens_heading_when_rejected_fixes_agree():
+    before, after = _locked_out(_drift, relock=False), _locked_out(_drift)
+    assert (before.gps_relocks, after.gps_relocks) == (0, 1)
+    assert before.gps_rejected == after.gps_rejected == 5
+    assert after.gps_consecutive_rejects == 0
+    # the plain filter stays certain of its heading; the re-locked one no longer is
+    assert after.ekf.P[2, 2] > 10 * before.ekf.P[2, 2]
+    assert np.all(np.linalg.eigvalsh(after.ekf.P) > 0)
+
+
+def test_relock_ignores_scattered_fixes_and_suspect_gps():
+    rng = np.random.default_rng(0)
+    noise = rng.choice([-1.0, 1.0], (7, 2)) * rng.uniform(20, 40, (7, 2))
+    for loc in (_locked_out(lambda i: noise[i]), _locked_out(_drift, suspect=True)):
+        assert loc.gps_relocks == 0 and loc.gps_rejected == 5
+        assert loc.gps_consecutive_rejects == 0              # still accepted ungated
+
+
+def test_relock_chi2_quantile():
+    from mamba_ekf.localizer import chi2_quantile_99
+    for dof, exact in ((2, 9.210), (8, 20.090), (16, 32.000)):
+        assert chi2_quantile_99(dof) == pytest.approx(exact, rel=0.015)

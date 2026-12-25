@@ -36,6 +36,9 @@ class Adapter:
         self.R_override = {'wheel': None, 'gps': None}
         self.mismatch = float('nan')    # aggregate anomaly score at the last tick
         self.latency = float('nan')     # inference time of the last tick [s]
+        # True while the adapter knows, from something other than the filter's own GPS
+        # innovations, that GPS is faulty (see Localizer.gps_suspect).
+        self.gps_suspect = False
 
     def prepare(self, rec: Recording, tick_t: np.ndarray, features: np.ndarray | None):
         """Called once before replay; reset all state here."""
@@ -43,6 +46,7 @@ class Adapter:
         self.R_override = {'wheel': None, 'gps': None}
         self.mismatch = float('nan')
         self.latency = float('nan')
+        self.gps_suspect = False
 
     def on_tick(self, i: int, t: float) -> None:
         pass
@@ -156,6 +160,7 @@ def replay(rec: Recording, adapter=None, noise: NoiseParams | None = None,
             latency.append(adapter.latency)
         loc.set_scales(**adapter.scales)
         loc.ekf.R_override.update(adapter.R_override)
+        loc.gps_suspect = adapter.gps_suspect
         if kind == TICK:
             scales.append(adapter.effective_scales())
     wall = time.perf_counter() - start

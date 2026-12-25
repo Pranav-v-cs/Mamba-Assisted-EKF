@@ -231,6 +231,8 @@ class OracleAdapter(Adapter):
         for key, start, end in self.intervals:
             if start <= t < end:
                 self.scales[key] = self.scale
+        self.gps_suspect = any(key == 'r_gps_scale' and start <= t < end
+                               for key, start, end in self.intervals)
 
 
 class CombinedAdapter(Adapter):
@@ -256,6 +258,7 @@ class CombinedAdapter(Adapter):
             estimates = [a.R_override[sensor] for a in self.adapters
                          if a.R_override[sensor] is not None]
             self.R_override[sensor] = (max(estimates, key=np.trace) if estimates else None)
+        self.gps_suspect = any(a.gps_suspect for a in self.adapters)
         scores = [a.mismatch for a in self.adapters if np.isfinite(a.mismatch)]
         self.mismatch = max(scores) if scores else float('nan')
 
