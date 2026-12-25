@@ -19,6 +19,7 @@ import yaml
 from mamba_ekf.esekf import NoiseParams
 from mamba_ekf.evaluation.metrics import MetricParams
 from mamba_ekf.localizer import LocalizerParams
+from mamba_ekf.gps_check import GpsCheckParams
 from mamba_ekf.monitor_meta import MonitorParams
 from mamba_ekf.training.config import TrainConfig
 
@@ -278,7 +279,7 @@ def _resolve_method(name: str, raw: dict, methods_raw: dict, models: dict) -> di
         'fixed': set(), 'nis': {'sensors', 'ewma_alpha', 'threshold', 'gain', 'max_scale'},
         'iae': {'sensors', 'window', 'min_scale', 'max_scale'},
         'sage_husa': {'sensors', 'b', 'min_scale', 'max_scale'}, 'oracle': {'scale', 'sensors'},
-        'learned': {'model', 'monitor', 'groups'}, 'combined': {'parts'},
+        'learned': {'model', 'monitor', 'groups', 'gps'}, 'combined': {'parts'},
         'estimator': {'estimator', 'params'}}[mtype]
     _check_keys(f'method {name}', spec, allowed)
     _check_keys(f'method {name}.localizer', spec.get('localizer', {}),
@@ -294,6 +295,8 @@ def _resolve_method(name: str, raw: dict, methods_raw: dict, models: dict) -> di
             raise ValueError(f'method {name}: unknown model {spec.get("model")!r}')
         _check_keys(f'method {name}.monitor', spec.get('monitor', {}),
                     {f.name for f in fields(MonitorParams)})
+        _check_keys(f'method {name}.gps', spec.get('gps', {}),
+                    {f.name for f in fields(GpsCheckParams)})
     for path, values in (spec.get('tune') or {}).items():
         root = path.split('.')[0]
         if root not in allowed - {'tune', 'label', 'sweep_value'}:

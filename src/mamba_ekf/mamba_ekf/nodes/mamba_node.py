@@ -48,6 +48,9 @@ class MambaNode(Node):
             self.monitor = MambaMonitor(self.params['model_path'],
                                         MonitorParams(**monitor_params),
                                         device=self.params['device'])
+            if self.monitor.task.uses_gps:
+                raise ValueError('models of a GPS task need feedback from the filter and '
+                                 'run only in offline replay so far')
             self.get_logger().info(
                 f"loaded {self.params['model_path']} ({self.monitor.backend} backend, "
                 f"{self.params['mode']} mode on {self.monitor.device})")

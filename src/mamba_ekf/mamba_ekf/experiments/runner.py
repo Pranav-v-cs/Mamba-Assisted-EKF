@@ -213,7 +213,7 @@ def build_adapter(spec: dict, model_paths: dict[str, str], cache=None):
             if not path.exists():
                 monitor = None
         adapter = A.LearnedAdapter(ckpt, params, groups=spec.get('groups'), device='cpu',
-                                   monitor=monitor)
+                                   monitor=monitor, gps=spec.get('gps'))
         if cache is not None:
             p = adapter.monitor.params
             adapter.cache_file = prediction_file(cache[0], model_paths[spec['model']],
@@ -297,10 +297,11 @@ def precompute_predictions(work: dict, out: Path, device: str, search_dirs, log=
         for path, mon in targets.items():
             mon.check_recording(rec)
             rate = mon.rate_hz or 20.0
-            if rate not in features:
-                features[rate] = rec.features(rate)[1]
+            layout = (rate, mon.features)
+            if layout not in features:
+                features[layout] = rec.features(rate, mon.features)[1]
             path.parent.mkdir(parents=True, exist_ok=True)
-            np.save(path, mon.predict_sequence(features[rate]))
+            np.save(path, mon.predict_sequence(features[layout]))
     log(f'[predict] done in {time.perf_counter() - start:.0f}s')
     del monitors
     if device == 'cuda':
@@ -555,7 +556,6 @@ def apply_tuning(exp: Experiment, out: Path, strict: bool = False):
 # --------------------------------------------------------------------- latency
 def stage_latency(exp: Experiment, out: Path, studies, iters=200, log=print):
     import torch
-    from mamba_ekf.features import FEATURES
     from mamba_ekf.models import count_parameters
     from mamba_ekf.monitor import MambaMonitor, MonitorParams
     path = out / 'latency.json'
@@ -579,7 +579,7 @@ def stage_latency(exp: Experiment, out: Path, studies, iters=200, log=print):
             entry['params'] = count_parameters(mon.model)
             lat = []
             for _ in range(window + 10 + iters):
-                o = mon.push(rng.normal(size=len(FEATURES)))
+                o = mon.push(rng.normal(size=len(mon.features)))
                 if o is not None:
                     lat.append(o.latency_s * 1e3)
             lat = np.asarray(lat[10:])

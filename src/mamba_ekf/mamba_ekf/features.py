@@ -11,6 +11,14 @@ import numpy as np
 
 FEATURES = ('cmd_v', 'cmd_w', 'imu_ax', 'imu_wz', 'wheel_v', 'wheel_w')
 
+# Extra channels of the GPS tasks: distance [m] between the latest fix and the one
+# ``baseline`` seconds before it. Heading-free, so it needs no filter state, and only
+# ever a target, never a model input; NaN without recent fixes. See mamba_ekf.gps_check.
+GPS_BASELINES = {'gps_step': 2.0, 'gps_track': 4.0}
+GPS_FEATURES = tuple(GPS_BASELINES)
+FEATURES_GPS = FEATURES + GPS_FEATURES
+GPS_MAX_AGE = 2.0             # s; an older latest fix says nothing about now
+
 # Legacy layout (task 'autoregressive'): every channel predicted one step ahead from
 # the history of all channels. Checkpoints without a 'task' entry use it.
 TARGETS = ('imu_ax', 'imu_wz', 'wheel_v', 'wheel_w')
@@ -51,17 +59,28 @@ class Task:
 
     @property
     def target_idx(self) -> list[int]:
-        return [FEATURES.index(t) for t in self.targets]
+        return [self.features.index(t) for t in self.targets]
+
+    @property
+    def uses_gps(self) -> bool:
+        return any(t in GPS_FEATURES for t in self.targets)
+
+    @property
+    def features(self) -> tuple[str, ...]:
+        """Column layout of the feature rows this task needs."""
+        return FEATURES_GPS if self.uses_gps else FEATURES
 
     @property
     def groups(self) -> dict[str, list[int]]:
         out: dict[str, list[int]] = {}
         for i, t in enumerate(self.targets):
+            if t in GPS_FEATURES:         # judged per fix by gps_check.GpsCheck
+                continue
             out.setdefault(SENSOR_GROUP[t.split('_')[0]], []).append(i)
         return out
 
     def head_masks(self) -> list[list[float]]:
-        return [[float(f in h.inputs) for f in FEATURES] for h in self.heads]
+        return [[float(f in h.inputs) for f in self.features] for h in self.heads]
 
 
 _CMD = ('cmd_v', 'cmd_w')
@@ -88,6 +107,14 @@ TASKS = {
         Head(('imu_wz',), ('wheel_v', 'wheel_w')),
     ), horizon=0),
 }
+# The same models with a third head that cross-checks GPS: how far GPS should say the
+# robot moved, from everything except GPS.
+for _name in ('consistency', 'consistency_nocmd'):
+    _heads = TASKS[_name].heads
+    _inputs = tuple(f for f in FEATURES if any(f in h.inputs for h in _heads))
+    _gps_name = _name.replace('consistency', 'consistency_gps')
+    TASKS[_gps_name] = Task(_gps_name, _heads + (Head(GPS_FEATURES, _inputs),), horizon=0)
+
 COMMAND_FEATURES = ('cmd_v', 'cmd_w')
 
 
@@ -97,6 +124,19 @@ def task_from_checkpoint(ckpt: dict) -> Task:
     if name not in TASKS:
         raise ValueError(f'checkpoint trained on unknown task {name!r}')
     return TASKS[name]
+
+
+def gps_distances(t: np.ndarray, xy: np.ndarray) -> np.ndarray:
+    """GPS_FEATURES at each fix: distance to the fix ``baseline`` seconds earlier, scaled
+    to exactly that baseline; NaN if there is no such fix (start, outage)."""
+    out = np.full((len(t), len(GPS_FEATURES)), np.nan)
+    for j, base in enumerate(GPS_BASELINES.values()):
+        ref = np.searchsorted(t, t - base + 0.05, side='right') - 1    # 50 ms jitter
+        ok = ref >= 0
+        dt = t[ok] - t[ref[ok]]
+        dist = np.linalg.norm(xy[ok] - xy[ref[ok]], axis=1)
+        out[ok, j] = np.where(dt <= 1.5 * base, dist * base / np.maximum(dt, 1e-9), np.nan)
+    return out
 
 
 def zoh_resample(series: dict[str, tuple[np.ndarray, np.ndarray]],

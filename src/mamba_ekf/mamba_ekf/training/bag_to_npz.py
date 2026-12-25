@@ -24,6 +24,7 @@ Rosario v1 converter does, for training data comparable with the real dataset: t
 message orientation is ignored (the real IMU has none), speed-dependent vibration fitted
 to Rosario v1 is added (mamba_ekf.vibration), and gravity is removed with
 datasets.rosario.planar_imu_series. The vibration is seeded from the bag name's number.
+GPS is thinned to 1 Hz and degraded to Rosario v1's noise (mamba_ekf.sim_gps).
 """
 
 import argparse
@@ -110,6 +111,9 @@ def read_bag(path: str, topics: dict[str, str], optional=('gt', 'label'),
     if imu_model == 'rosario':
         arrays['imu'] = rosario_imu(arrays, name, vibration)
         arrays.pop('imu_raw')
+        if 'gps_t' in arrays:
+            from mamba_ekf.sim_gps import rosario_gps
+            arrays.update(rosario_gps(arrays, name))
     return Recording(**arrays, name=name)
 
 

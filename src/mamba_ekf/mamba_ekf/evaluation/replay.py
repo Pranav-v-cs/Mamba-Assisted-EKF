@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from mamba_ekf.esekf import PX, PY, V, YAW, NoiseParams, UpdateResult
+from mamba_ekf.features import FEATURES
 from mamba_ekf.localizer import Localizer, LocalizerParams
 from mamba_ekf.recording import Recording
 
@@ -29,6 +30,7 @@ class Adapter:
     ``effective_scales`` is what gets logged for detection / false-alarm metrics.
     """
     needs_features = False
+    feature_layout = FEATURES       # columns of the features passed to ``prepare``
 
     def __init__(self):
         self.rate_hz = DEFAULT_TICK_HZ
@@ -65,6 +67,8 @@ class MonitorAdapter(Adapter):
 
     def __init__(self, monitor):
         super().__init__()
+        if monitor.task.uses_gps:
+            raise ValueError('GPS tasks need filter feedback: use LearnedAdapter')
         self.monitor = monitor
         self.rate_hz = monitor.rate_hz or DEFAULT_TICK_HZ
 
@@ -107,7 +111,7 @@ def replay(rec: Recording, adapter=None, noise: NoiseParams | None = None,
 
     loc = Localizer(noise, params)
     if adapter.needs_features:
-        tick_t, feats = rec.features(adapter.rate_hz)
+        tick_t, feats = rec.features(adapter.rate_hz, adapter.feature_layout)
     else:
         start = max(rec.imu_t[0], rec.wheel_t[0] if len(rec.wheel_t) else rec.imu_t[0])
         tick_t, feats = np.arange(start, rec.imu_t[-1], 1.0 / adapter.rate_hz), None

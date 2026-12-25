@@ -24,7 +24,8 @@ import numpy as np
 
 from mamba_ekf.disturbances import event_sensor
 from mamba_ekf.evaluation.replay import Adapter
-from mamba_ekf.features import GROUPS
+from mamba_ekf.features import FEATURES_GPS, GROUPS
+from mamba_ekf.gps_check import GpsCheck, GpsCheckParams
 from mamba_ekf.monitor_meta import MonitorParams
 
 SENSOR_SCALE = {'wheel': 'r_wheel_scale', 'gps': 'r_gps_scale', 'imu': 'q_scale'}
@@ -164,15 +165,20 @@ class LearnedAdapter(Adapter):
     which matches tick-by-tick inference (see tests); latency is measured separately.
     If ``cache_file`` is set and exists, predictions are loaded from it instead
     (the experiment runner precomputes them on the GPU).
+
+    A model of a GPS task also predicts how far GPS should say the robot moved; a
+    GpsCheck (settings ``gps``) turns that into GPS noise, extra wheel noise and
+    ``gps_suspect``.
     """
     needs_features = True
 
     def __init__(self, model_path: str | None, params: MonitorParams | None = None,
-                 groups: list[str] | None = None, device: str = 'cpu', monitor=None):
+                 groups: list[str] | None = None, device: str = 'cpu', monitor=None,
+                 gps: dict | None = None):
         """``monitor``: a ready monitor instead of loading ``model_path`` (e.g. a
         torch-free monitor_meta.CachedMonitor when predictions are cached)."""
         super().__init__()
-        unknown = set(groups or []) - set(GROUPS)
+        unknown = set(groups or []) - set(GROUPS) - {'r_gps_scale'}
         if unknown:
             raise ValueError(f'unknown adaptation groups {sorted(unknown)}')
         if monitor is None:
@@ -184,10 +190,22 @@ class LearnedAdapter(Adapter):
                                    if g in groups}
         self.rate_hz = self.monitor.rate_hz or self.rate_hz
         self.cache_file = None
+        self.feature_layout = tuple(self.monitor.features)
+        self.gps_params = None
+        if self.feature_layout == FEATURES_GPS:
+            self.gps_params = GpsCheckParams(**(gps or {}))
+            self.gps_channels = [list(self.monitor.targets).index(c)
+                                 for c in ('gps_step', 'gps_track')]
+        elif gps:
+            raise ValueError("'gps' settings need a model trained on a GPS task")
+        # GPS channels feed GPS and wheel noise; ``groups`` restricts those too
+        self.adapts = {g: groups is None or g in groups
+                       for g in ('r_wheel_scale', 'r_gps_scale')}
 
     def prepare(self, rec, tick_t, features):
         super().prepare(rec, tick_t, features)
         self.monitor.check_recording(rec)
+        features = features[:, :len(self.feature_layout)]
         self.predicted = None
         if self.cache_file is not None and self.cache_file.exists():
             cached = np.load(self.cache_file)
@@ -197,12 +215,35 @@ class LearnedAdapter(Adapter):
             self.predicted = self.monitor.predict_sequence(features)
         self.observed = features[:, self.monitor.target_idx_np]
         self.detector = self.monitor.make_detector()
+        if self.gps_params is not None:
+            self.check = GpsCheck(self.gps_params)
+            self.new_fix = None
 
     def on_tick(self, i, t):
         if np.isnan(self.predicted[i, 0]):
             return
         self.scales.update(self.detector.update(self.predicted[i], self.observed[i]))
         self.mismatch = max(self.detector.group_scores().values(), default=0.0)
+        if self.gps_params is not None:
+            self._check_gps(i)
+
+    def on_update(self, sensor, t, result):
+        if sensor == 'gps' and self.gps_params is not None and result is not None:
+            self.new_fix = (t, result.nis)
+
+    def _check_gps(self, i):
+        if self.new_fix is not None:
+            (t, nis), self.new_fix = self.new_fix, None
+            z = [(self.observed[i, c] - self.predicted[i, c]) / self.monitor.residual_std[c]
+                 for c in self.gps_channels]
+            self.check.on_fix(t, float(z[0]), float(z[1]), nis)
+        if self.adapts['r_wheel_scale']:
+            self.scales['r_wheel_scale'] = max(self.scales['r_wheel_scale'],
+                                               self.check.wheel_scale)
+        if self.adapts['r_gps_scale']:
+            self.scales['r_gps_scale'] = self.check.gps_scale
+            self.gps_suspect = self.check.suspect
+        self.mismatch = max(self.mismatch, self.check.score)
 
 
 class OracleAdapter(Adapter):
@@ -245,6 +286,7 @@ class CombinedAdapter(Adapter):
         if len(rates) > 1:
             raise ValueError(f'combined learned adapters need one rate, got {rates}')
         self.rate_hz = rates.pop() if rates else self.rate_hz
+        self.feature_layout = max((a.feature_layout for a in adapters), key=len)
 
     def prepare(self, rec, tick_t, features):
         super().prepare(rec, tick_t, features)

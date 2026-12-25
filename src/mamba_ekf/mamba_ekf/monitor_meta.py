@@ -11,11 +11,12 @@ predictions, so evaluation workers replay cached predictions without loading tor
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
 
+from mamba_ekf.features import FEATURES
 from mamba_ekf.mismatch import MismatchDetector
 
 
@@ -40,6 +41,7 @@ class MonitorMeta:
     residual_std: list[float]
     groups: dict[str, list[int]]
     uses_commands: bool
+    features: list[str] = field(default_factory=lambda: list(FEATURES))
 
     def save(self, path) -> None:
         Path(path).write_text(json.dumps(asdict(self)))
@@ -69,6 +71,7 @@ class CachedMonitor:
         self.groups = {g: list(v) for g, v in meta.groups.items()}
         self.uses_commands = bool(meta.uses_commands)
         self.task_name = meta.task
+        self.features = tuple(meta.features)
 
     def check_recording(self, rec):
         check_commands(rec, self.uses_commands, self.task_name)

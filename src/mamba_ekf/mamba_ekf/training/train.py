@@ -95,16 +95,23 @@ class DeviceWindows:
             yield self.batch(order[b:b + batch_size])
 
 
-def load_sequences(paths: list[str], margin: float):
-    """Returns (feature sequences, disturbed masks, sample rate)."""
+def load_sequences(paths: list[str], margin: float, layout: tuple[str, ...] = FEATURES):
+    """Returns (feature sequences, masks of rows to leave out, sample rate). Left out are
+    disturbed rows and, for the GPS layout, rows without a GPS distance."""
     seqs, masks, rates = [], [], set()
     for p in paths:
         data = np.load(p)
         if tuple(data['feature_names']) != FEATURES:
             raise SystemExit(f'{p}: feature layout {tuple(data["feature_names"])} != {FEATURES}')
-        seqs.append(data['features'].astype(np.float32))
-        masks.append(Recording.load(p).disturbed_mask(data['times'], margin))
-        rates.add(float(data['rate_hz']))
+        rec, rate = Recording.load(p), float(data['rate_hz'])
+        feats, mask = data['features'], rec.disturbed_mask(data['times'], margin)
+        if tuple(layout) != FEATURES:
+            feats = rec.features(rate, layout)[1]
+            missing = np.isnan(feats).any(axis=1)
+            feats, mask = np.nan_to_num(feats), mask | missing
+        seqs.append(feats.astype(np.float32))
+        masks.append(mask)
+        rates.add(rate)
     if len(rates) != 1:
         raise SystemExit(f'recordings have different feature rates: {sorted(rates)}')
     return seqs, masks, rates.pop()
@@ -223,7 +230,7 @@ def history_baseline(ckpt_path: str, data: list[str], device: str = 'auto',
     cfg = TrainConfig(**ckpt['train_config'])
     task, window, h = TASKS[ckpt['task']], cfg.window, ckpt['horizon']
     runs = select_runs(data, cfg.train_runs)
-    seqs, masks, _ = load_sequences(runs, cfg.label_margin)
+    seqs, masks, _ = load_sequences(runs, cfg.label_margin, task.features)
     mean, std = np.asarray(ckpt['feature_mean']), np.asarray(ckpt['feature_std'])
     seqs = [((s - mean) / std).astype(np.float32) for s in seqs]
     split = [int(len(s) * (1.0 - cfg.val_fraction)) for s in seqs]
@@ -291,7 +298,7 @@ def train_model(data: list[str], cfg: TrainConfig, out: str, log=print) -> dict:
                           else 'cuda' if torch.cuda.is_available() else 'cpu')
 
     data = select_runs(data, cfg.train_runs)
-    seqs, masks, rate_hz = load_sequences(data, cfg.label_margin)
+    seqs, masks, rate_hz = load_sequences(data, cfg.label_margin, task.features)
     split = [int(len(s) * (1.0 - cfg.val_fraction)) for s in seqs]
     train_raw = [s[:k] for s, k in zip(seqs, split)]
     val_raw = [s[k:] for s, k in zip(seqs, split)]
@@ -301,7 +308,7 @@ def train_model(data: list[str], cfg: TrainConfig, out: str, log=print) -> dict:
     stacked = np.concatenate([s[~m] for s, m in zip(train_raw, train_mask)])
     mean = stacked.mean(axis=0)
     std = np.maximum(stacked.std(axis=0), 1e-6)
-    input_mask = np.array([f not in cfg.drop_features for f in FEATURES], dtype=np.float32)
+    input_mask = np.array([f not in cfg.drop_features for f in task.features], dtype=np.float32)
 
     def normalise(s):
         return (s - mean) / std
@@ -324,10 +331,10 @@ def train_model(data: list[str], cfg: TrainConfig, out: str, log=print) -> dict:
     if len(task.heads) > 1:
         heads = [{'n_out': len(h.targets), 'input_mask': m}
                  for h, m in zip(task.heads, task.head_masks())]
-    elif task.heads[0].inputs != FEATURES:
+    elif task.heads[0].inputs != task.features:
         input_mask = input_mask * np.asarray(task.head_masks()[0], dtype=np.float32)
     in_mask = torch.from_numpy(input_mask).to(device)
-    model = build_model(cfg.arch, len(FEATURES), len(target_idx), backend=backend,
+    model = build_model(cfg.arch, len(task.features), len(target_idx), backend=backend,
                         heads=heads, **cfg.model).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.epochs)

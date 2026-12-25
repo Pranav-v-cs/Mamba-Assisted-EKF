@@ -59,6 +59,7 @@ class MambaMonitor:
         self.task = task_from_checkpoint(ckpt)
         self.horizon = int(ckpt.get('horizon', self.task.horizon))
         self.targets = self.task.targets
+        self.features = self.task.features
         self.target_idx_np = np.asarray(self.task.target_idx)
         if len(self.residual_std) != len(self.targets):
             raise ValueError(f'{model_path}: {len(self.residual_std)} residual stds for '
@@ -99,7 +100,7 @@ class MambaMonitor:
             targets=list(self.targets), target_idx=[int(i) for i in self.target_idx_np],
             residual_std=[float(x) for x in self.residual_std],
             groups={g: [int(i) for i in v] for g, v in self.task.groups.items()},
-            uses_commands=self.uses_commands)
+            uses_commands=self.uses_commands, features=list(self.features))
 
     @property
     def backend(self) -> str:
@@ -173,7 +174,8 @@ class MambaMonitor:
         return out
 
     def normalise(self, x):
-        return (x - self.mean) / self.std * self.input_mask
+        # GPS channels are NaN without recent fixes; they are masked, but NaN * 0 is NaN
+        return torch.nan_to_num((x - self.mean) / self.std) * self.input_mask
 
     def denormalise_targets(self, y) -> np.ndarray:
         return (y * self.std[self.target_idx] + self.mean[self.target_idx]).cpu().numpy()

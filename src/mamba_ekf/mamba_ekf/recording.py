@@ -9,7 +9,9 @@ from pathlib import Path
 
 import numpy as np
 
-from mamba_ekf.features import FEATURES, zoh_resample
+from mamba_ekf.features import (FEATURES, FEATURES_GPS, GPS_FEATURES, GPS_MAX_AGE,
+                                gps_distances, zoh_resample)
+from mamba_ekf.geo import LocalENU
 
 LABEL_SEP = '|'
 
@@ -45,15 +47,37 @@ class Recording:
     name: str = ''
 
     # ----------------------------------------------------------------- features
-    def features(self, rate_hz: float) -> tuple[np.ndarray, np.ndarray]:
-        """Model input features on a fixed-rate grid (see features.FEATURES)."""
+    def features(self, rate_hz: float, layout: tuple[str, ...] = FEATURES
+                 ) -> tuple[np.ndarray, np.ndarray]:
+        """Model features on a fixed-rate grid, columns as in ``layout``
+        (features.FEATURES or FEATURES_GPS; the grid is the same for both)."""
         series = {
             'cmd_v': (self.cmd_t, self.cmd[:, 0]), 'cmd_w': (self.cmd_t, self.cmd[:, 1]),
             'imu_ax': (self.imu_t, self.imu[:, 1]), 'imu_wz': (self.imu_t, self.imu[:, 0]),
             'wheel_v': (self.wheel_t, self.wheel[:, 0]),
             'wheel_w': (self.wheel_t, self.wheel[:, 1]),
         }
-        return zoh_resample(series, rate_hz)
+        grid, feats = zoh_resample(series, rate_hz)
+        if tuple(layout) == FEATURES:
+            return grid, feats
+        if tuple(layout) != FEATURES_GPS:
+            raise ValueError(f'unknown feature layout {layout}')
+        return grid, np.column_stack([feats, self._gps_features(grid)]).astype(np.float32)
+
+    def _gps_features(self, grid: np.ndarray) -> np.ndarray:
+        ok = np.isfinite(self.gps).all(axis=1)
+        if len(self.gps_status) == len(self.gps_t):
+            ok &= self.gps_status > -1                      # NavSatStatus.STATUS_NO_FIX
+        t = self.gps_t[ok]
+        out = np.full((len(grid), len(GPS_FEATURES)), np.nan)
+        if len(t) == 0:
+            return out
+        enu = LocalENU()
+        dist = gps_distances(t, np.array([enu.to_local(*fix) for fix in self.gps[ok]]))
+        i = np.searchsorted(t, grid, side='right') - 1
+        fresh = (i >= 0) & (grid - t[np.maximum(i, 0)] <= GPS_MAX_AGE)
+        out[fresh] = dist[i[fresh]]
+        return out
 
     # ------------------------------------------------------------------- labels
     def label_intervals(self) -> list[tuple[str, float, float]]:

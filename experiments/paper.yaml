@@ -109,6 +109,10 @@ models:
 
   mamba_ar:      {base: mamba, task: autoregressive}
   mamba_nocmd:   {base: mamba, task: consistency_nocmd}           # IMU <-> wheels only (no commands)
+  # a third head cross-checks GPS (mamba_ekf.gps_check); linear: is a network needed for it?
+  mamba_gps:       {base: mamba, task: consistency_gps}
+  mamba_gps_nocmd: {base: mamba, task: consistency_gps_nocmd}
+  linear_gps:      {base: linear, task: consistency_gps}
   mamba_nowheel: {base: mamba, drop_features: [wheel_v, wheel_w]}  # gyro from commands only
   mamba_noimu:   {base: mamba, drop_features: [imu_ax, imu_wz]}    # wheels from commands only
 
@@ -163,6 +167,12 @@ methods:
            parts: [mamba, {type: nis, sensors: [gps]}],
            tune: {parts.0.monitor.threshold: [1.5, 2.0, 3.0, 5.0],
                   parts.1.threshold: [1.5, 2.0, 3.0, 5.0]}}
+  mamba_gps: {type: learned, model: mamba_gps, label: Mamba + GPS check, tune: &gps_detector
+              {monitor.threshold: [1.5, 2.0, 3.0, 5.0], monitor.gain: [0.5, 1.0, 2.0],
+               gps.hold: [10.0, 30.0]}}
+  mamba_gps_nocmd: {type: learned, model: mamba_gps_nocmd, label: "Mamba + GPS check, w/o commands",
+                    tune: *gps_detector}
+  linear_gps: {type: learned, model: linear_gps, label: Linear-FIR + GPS check, tune: *gps_detector}
   oracle: {type: oracle, label: Oracle (labels), tune: {scale: [5.0, 20.0, 100.0]}}
   # other localization approaches on the same episodes (see experiments/estimators.py)
   rtk: {type: estimator, estimator: rtk_esekf, label: RTK-GNSS + ESEKF}
@@ -232,6 +242,10 @@ studies:
     methods: [mamba, mamba_ar, mamba_no_q, mamba_no_wheel, mamba_no_ewma, mamba_nocmd,
               mamba_nowheel_in, mamba_noimu_in, mamba_stream, fixed]
     reference: mamba
+  gps_check:
+    description: Cross-checking GPS with the learned model (every method re-locks GPS).
+    methods: [fixed, nis, mamba, hybrid, linear_gps, mamba_gps, mamba_nocmd, mamba_gps_nocmd, oracle]
+    reference: mamba_gps
   context_length:
     description: Effect of the temporal context (history window) length.
     methods: [mamba_w10, mamba_w25, mamba_w50, mamba_w100, mamba_w200]
